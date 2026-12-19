@@ -9,8 +9,8 @@
 #    - duplicates are detected by bytes and by content (metadata/name changed);
 #    - an update adds only new files and skips files in _rejected/;
 #    - re-running is idempotent;
-#    - --link-duplicates turns identical copies into hard links without
-#      changing the content of the archive;
+#    - --dedupe-folders link / keep-albums / keep-years handle the photos
+#      stored in more than one folder without losing any file;
 #    - bash and Python produce the same archive, the same log and the same cache.
 #
 #  Requirements: exiftool, ImageMagick (convert/identify), ffmpeg, python3,
@@ -101,11 +101,11 @@ run() {  # impl source archive [options...]   (answers YES to the prompt)
     script -qec "$cmd" /dev/null <<< "YES" > "$WORK/out_$impl.txt" 2>&1 || true
     sed -i 's/\x1b\[[0-9;]*m//g; s/\r//g' "$WORK/out_$impl.txt"
 }
-run_link() {  # impl archive [options...]
-    local impl="$1" arch="$2"; shift 2
+run_dedupe() {  # impl archive mode [options...]
+    local impl="$1" arch="$2" mode="$3"; shift 3
     local cmd
-    if [[ "$impl" == sh ]]; then cmd="bash $(printf '%q ' "$SH" -d "$arch" --link-duplicates "$@")"
-    else cmd="python3 $(printf '%q ' "$PY" -d "$arch" --link-duplicates "$@")"; fi
+    if [[ "$impl" == sh ]]; then cmd="bash $(printf '%q ' "$SH" -d "$arch" --dedupe-folders "$mode" "$@")"
+    else cmd="python3 $(printf '%q ' "$PY" -d "$arch" --dedupe-folders "$mode" "$@")"; fi
     script -qec "$cmd" /dev/null <<< "YES" > "$WORK/out_$impl.txt" 2>&1 || true
     sed -i 's/\x1b\[[0-9;]*m//g; s/\r//g' "$WORK/out_$impl.txt"
 }
@@ -144,19 +144,43 @@ for impl in sh py; do
     run "$impl" "$W/b1" "$A" --copy
     expect "$impl" "0 15 2 0 0 0" "re-run is idempotent"
 
-    # --link-duplicates: the same photo is in "Paris 2019" and in "Photos from 2019"
+    # --dedupe-folders: the same photo is in "Paris 2019" and in "Photos from 2019"
+    cp -a "$A" "$W/arch_keep_albums"; cp -a "$A" "$W/arch_keep_years"
     before_tree="$(tree_of "$A")"
-    run_link "$impl" "$A"
+    run_dedupe "$impl" "$A" link
     check "$impl: link dry run finds 1 copy" grep -q "Copies to replace with hard links: *1$" "$WORK/out_$impl.txt"
     check "$impl: link dry run touches nothing" test "$(stat -c %h "$A/Photos from 2019/IMG_0001.jpg")" -eq 1
-    run_link "$impl" "$A" --apply
-    check "$impl: copies are now the same file" test "$(stat -c %i "$A/Photos from 2019/IMG_0001.jpg")" -eq "$(stat -c %i "$A/Paris 2019/IMG_0001.jpg")"
-    check "$impl: archive content unchanged after linking" test "$before_tree" == "$(tree_of "$A")"
-    check "$impl: link log written" bash -c "ls '$A'/_log/link_*.tsv >/dev/null"
-    run_link "$impl" "$A"
+    run_dedupe "$impl" "$A" link --apply
+    check "$impl: link: copies are now the same file" test "$(stat -c %i "$A/Photos from 2019/IMG_0001.jpg")" -eq "$(stat -c %i "$A/Paris 2019/IMG_0001.jpg")"
+    check "$impl: link: archive content unchanged" test "$before_tree" == "$(tree_of "$A")"
+    check "$impl: link: log written" bash -c "ls '$A'/_log/dedupe_link_*.tsv >/dev/null"
+    run_dedupe "$impl" "$A" link
     check "$impl: link is idempotent" grep -q "Nothing to do" "$WORK/out_$impl.txt"
-    run_link "$impl" "$A" --apply --copy
-    check "$impl: --link-duplicates refuses --copy" grep -q "cannot be combined" "$WORK/out_$impl.txt"
+    run_dedupe "$impl" "$A" link --apply --copy
+    check "$impl: --dedupe-folders refuses --copy" grep -q "cannot be combined" "$WORK/out_$impl.txt"
+    run_dedupe "$impl" "$A" wrong
+    check "$impl: --dedupe-folders rejects an unknown mode" grep -qiE "must be|invalid choice" "$WORK/out_$impl.txt"
+
+    K="$W/arch_keep_albums"
+    run_dedupe "$impl" "$K" keep-albums
+    check "$impl: keep-albums dry run lists year folders" grep -qx "      Photos from 2019" "$WORK/out_$impl.txt"
+    check "$impl: keep-albums dry run finds 1 copy" grep -q "Copies to set aside: *1 " "$WORK/out_$impl.txt"
+    check "$impl: keep-albums dry run touches nothing" test -f "$K/Photos from 2019/IMG_0001.jpg"
+    run_dedupe "$impl" "$K" keep-albums --apply
+    check "$impl: keep-albums: year copy set aside" test -f "$K/_duplicates/folders/Photos from 2019/IMG_0001.jpg"
+    check "$impl: keep-albums: year copy gone" test ! -e "$K/Photos from 2019/IMG_0001.jpg"
+    check "$impl: keep-albums: album copy and sidecar kept" test -f "$K/Paris 2019/IMG_0001.jpg" -a -f "$K/Paris 2019/IMG_0001.jpg.json"
+    check "$impl: keep-albums: different photo with same name kept" test -f "$K/Photos from 2019/IMG_0001__2.jpg"
+    run_dedupe "$impl" "$K" keep-albums
+    check "$impl: keep-albums is idempotent" grep -q "Nothing to do" "$WORK/out_$impl.txt"
+
+    Y="$W/arch_keep_years"
+    run_dedupe "$impl" "$Y" keep-years --apply
+    check "$impl: keep-years: album copy set aside with its sidecar" test -f "$Y/_duplicates/folders/Paris 2019/IMG_0001.jpg" -a -f "$Y/_duplicates/folders/Paris 2019/IMG_0001.jpg.json"
+    check "$impl: keep-years: year copy kept" test -f "$Y/Photos from 2019/IMG_0001.jpg"
+    check "$impl: keep-years: other album files kept" test -f "$Y/Paris 2019/IMG_0002.jpg" -a -f "$Y/Paris 2019/friend(1).jpg"
+    check "$impl: keep-years: no file lost" test "$(find "$Y" -type f -not -path '*/_log/*' -not -path '*/_index/*' | wc -l)" -eq "$(find "$A" -type f -not -path '*/_log/*' -not -path '*/_index/*' | wc -l)"
+
     run "$impl" "$W/b1" "$A" --copy
     expect "$impl" "0 15 2 0 0 0" "normal run after linking"
 
@@ -193,6 +217,8 @@ done
 echo "== bash vs python"
 check "same archive content (first backup + update)" diff <(tree_of "$WORK/sh/archive") <(tree_of "$WORK/py/archive")
 check "same archive content (--move)" diff <(tree_of "$WORK/sh/archive_move") <(tree_of "$WORK/py/archive_move")
+check "same archive content (keep-albums)" diff <(tree_of "$WORK/sh/arch_keep_albums") <(tree_of "$WORK/py/arch_keep_albums")
+check "same archive content (keep-years)" diff <(tree_of "$WORK/sh/arch_keep_years") <(tree_of "$WORK/py/arch_keep_years")
 check "same archive content (--no-content)" diff <(tree_of "$WORK/sh/archive_nocontent") <(tree_of "$WORK/py/archive_nocontent")
 check "same log of the last update" diff \
     <(norm_log "$(last_log "$WORK/sh/archive")" "$WORK/sh" "$WORK/sh/archive") \

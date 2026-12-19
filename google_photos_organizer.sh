@@ -57,8 +57,10 @@ NO_CONTENT=0
 SKIP_TRASH=0
 TAKEOUT_NAME=""
 ONLY=()
-LINK=0
+DEDUPE=""
 APPLY=0
+# Takeout year folders, depending on the account language (matched case-insensitively)
+YEAR_RE='^(photos from|foto da|fotos de|fotos von|photos de|foto.s uit|zdjęcia z) (19|20)[0-9]{2}$'
 
 # Name of the photos folder inside Takeout, depending on the account language
 KNOWN_PHOTOS_DIRS=("Google Photos" "Google Foto" "Google Fotos" "Google Fotó" "Google Zdjęcia")
@@ -81,12 +83,23 @@ Options:
   --no-content        Do not compare photo/video content (faster, more doubtful cases)
   --takeout-name NAME Name of the photos folder inside Takeout/, if not
                       auto-detected (e.g. "Google Photos")
-  --link-duplicates   Separate operation on an existing archive (-d): replace
-                      identical copies of the same file in different folders
-                      (e.g. an album and "Photos from <year>") with hard links,
-                      so each photo uses disk space only once. Dry run unless
-                      --apply is given.
-  --apply             Execute --link-duplicates for real
+  --dedupe-folders MODE
+                      Separate operation on an existing archive (-d), for the
+                      photos stored in more than one folder (e.g. in an album
+                      and in "Photos from <year>"). Dry run unless --apply.
+                        link         replace identical copies with hard links:
+                                     every folder stays complete, the photo
+                                     uses disk space only once
+                        keep-albums  keep the copy in the albums, set aside the
+                                     copies in the year folders
+                        keep-years   keep the copy in the year folders, set
+                                     aside the copies in the albums
+                      Copies set aside go to <archive>/_duplicates/folders/
+                      (never deleted). Without this option nothing changes.
+  --apply             Execute --dedupe-folders for real
+  --year-folders REGEX
+                      Regular expression (case-insensitive) recognising the
+                      year folders, if the default one does not match yours
   -h, --help          Show this help
 
 Examples:
@@ -95,9 +108,9 @@ Examples:
   google_photos_organizer.sh -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos --copy
   # one year later, new downloads in another folder
   google_photos_organizer.sh -s ~/Downloads/backup_2027 -d ~/Pictures/GooglePhotos --copy
-  # save disk space: hard-link identical copies inside the archive
-  google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates
-  google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates --apply
+  # photos in more than one folder: simulate, then apply
+  google_photos_organizer.sh -d ~/Pictures/GooglePhotos --dedupe-folders link
+  google_photos_organizer.sh -d ~/Pictures/GooglePhotos --dedupe-folders link --apply
 
 Albums downloaded by hand = every folder in -s except takeout-*, the archive
 and folders whose name starts with "_" or ".".
@@ -115,8 +128,9 @@ while [[ $# -gt 0 ]]; do
         --skip-trash) SKIP_TRASH=1; shift ;;
         --no-content) NO_CONTENT=1; shift ;;
         --takeout-name) TAKEOUT_NAME="${2:?missing value for --takeout-name}"; shift 2 ;;
-        --link-duplicates) LINK=1; shift ;;
+        --dedupe-folders) DEDUPE="${2:?missing value for --dedupe-folders}"; shift 2 ;;
         --apply) APPLY=1; shift ;;
+        --year-folders) YEAR_RE="${2:?missing value for --year-folders}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
     esac
@@ -130,8 +144,9 @@ info() { echo "${GRN}>>${RST} $*"; }
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 bytes"; }
 csort() { LC_ALL=C sort -z; }   # byte order: same order as the Python version
 
-(( APPLY && ! LINK )) && die "--apply is only used together with --link-duplicates"
-if (( LINK )) && [[ "$MODE" != "dry" ]]; then die "--link-duplicates cannot be combined with --copy or --move"; fi
+case "$DEDUPE" in ""|link|keep-albums|keep-years) ;; *) die "--dedupe-folders must be link, keep-albums or keep-years" ;; esac
+if (( APPLY )) && [[ -z "$DEDUPE" ]]; then die "--apply is only used together with --dedupe-folders"; fi
+if [[ -n "$DEDUPE" && "$MODE" != "dry" ]]; then die "--dedupe-folders cannot be combined with --copy or --move"; fi
 
 # -----------------------------------------------------------------------------
 # Preliminary checks
@@ -154,29 +169,78 @@ SRC_ROOT="$(realpath "$SRC_ROOT")"
 [[ -n "$DEST" ]] || DEST="$SRC_ROOT/Google_Photos_archive"
 DEST="$(realpath -m "$DEST")"
 # =============================================================================
-#  --link-duplicates: replace identical copies inside the archive with hard links
+#  --dedupe-folders: photos stored in more than one folder of the archive
 #
-#  The same photo is often stored in several folders of the archive (e.g. in an
-#  album and in "Photos from <year>", exactly as Google Takeout does). This turns
-#  byte-identical copies into hard links: every folder still shows the file, but
-#  it uses disk space only once. .json files and the special "_" folders are
-#  left alone. Every pair is compared byte by byte before linking, and the
-#  replacement is atomic (link to a temporary name, then rename over the copy).
+#  The same photo is often in several folders (e.g. in an album and in
+#  "Photos from <year>", exactly as Google Takeout does). Modes:
+#    link         byte-identical copies become hard links: every folder stays
+#                 complete, the data is stored once
+#    keep-albums  copies in the year folders are set aside, album copies stay
+#    keep-years   copies in the albums are set aside, year-folder copies stay
+#  Only byte-identical files are considered; .json files and the special "_"
+#  folders are never touched directly (sidecars move with their photo).
+#  Nothing is deleted: copies set aside go to _duplicates/folders/.
 # =============================================================================
-link_duplicates() {
-    local f line meta sz mt ino dev h k master m_ino cnt tmp i done_=0 err=0 hashed=0 groups=0 saved=0
-    local -a FILES=() GKEYS=() PLAN_M=() PLAN_D=() list=()
-    local -A F_SIZE=() F_STAMP=() F_INODE=() BYSIZE=() GROUP=() seen=()
+is_year_folder() {
+    local r=1
+    shopt -s nocasematch
+    [[ "$1" =~ $YEAR_RE ]] && r=0
+    shopt -u nocasematch
+    return $r
+}
+
+dfree() {   # first free name for $1 (name__2.ext, name__3.ext, ...)
+    local p="$1" d n b e i=2
+    [[ -e "$p" ]] || { printf '%s' "$p"; return; }
+    d="$(dirname "$p")"; n="$(basename "$p")"; b="${n%.*}"; e=".${n##*.}"
+    if [[ "$n" != *.* || -z "$b" ]]; then b="$n"; e=""; fi
+    while [[ -e "$d/${b}__${i}${e}" ]]; do i=$((i+1)); done
+    printf '%s' "$d/${b}__${i}${e}"
+}
+
+sidecars_of() {  # .json sidecars of a photo, in the same folder
+    local f="$1" d n s re='^(.*)(\([0-9]+\))(\.[^.]+)$'
+    d="$(dirname "$f")"; n="$(basename "$f")"
+    for s in "$d/$n.json" "$d/$n".*.json; do [[ -f "$s" ]] && printf '%s\0' "$s"; done
+    if [[ "$n" =~ $re ]]; then     # IMG(1).jpg -> IMG.jpg(1).json
+        s="$d/${BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[2]}.json"
+        [[ -f "$s" ]] && printf '%s\0' "$s"
+    fi
+    return 0
+}
+
+dedupe_folders() {
+    local f d n line meta sz mt ino dev h k cnt tmp i top q sc master m_ino
+    local done_=0 err=0 groups=0 saved=0 multi=0 nside=0
+    local -a FILES=() GKEYS=() PLAN_M=() PLAN_D=() list=() keep=() drop=() YEARS=() ALBUMS=()
+    local -A F_SIZE=() F_STAMP=() F_INODE=() F_TOP=() BYSIZE=() GROUP=() seen=() IS_YEAR=() tops=()
     [[ -d "$DEST" ]] || die "archive not found: $DEST (use -d)"
 
     info "Archive: $DEST"
-    if (( APPLY )); then info "Mode: ${BLD}LINK DUPLICATES${RST}"
-    else info "Mode: ${BLD}DRY RUN${RST} of --link-duplicates (no file will be touched)"; fi
+    case "$DEDUPE" in
+        link)        info "Operation: ${BLD}link${RST} (identical copies in different folders become hard links)" ;;
+        keep-albums) info "Operation: ${BLD}keep-albums${RST} (keep the album copy, set aside the copies in the year folders)" ;;
+        keep-years)  info "Operation: ${BLD}keep-years${RST} (keep the year-folder copy, set aside the copies in the albums)" ;;
+    esac
+    (( APPLY )) || info "Mode: ${BLD}DRY RUN${RST} (no file will be touched)"
 
     if (( APPLY )); then
         LOCK_DIR="$(dirname "$DEST")/.$(basename "$DEST").lock"
         mkdir "$LOCK_DIR" 2>/dev/null || die "another run seems to be in progress (remove $LOCK_DIR if that is not the case)"
         trap 'rm -f -- "${CUR_TMP:-}"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+    fi
+
+    if [[ "$DEDUPE" != link ]]; then
+        while IFS= read -r -d '' n; do
+            if is_year_folder "$n"; then YEARS+=("$n"); IS_YEAR["$n"]=1; else ALBUMS+=("$n"); fi
+        done < <(for d in "$DEST"/*/; do n="$(basename "$d")"; [[ "$n" == _* ]] || printf '%s\0' "$n"; done | csort)
+        echo
+        info "Year folders recognised (${#YEARS[@]}):"
+        for n in "${YEARS[@]}"; do echo "      $n"; done
+        info "Album folders (${#ALBUMS[@]}):"
+        for n in "${ALBUMS[@]}"; do echo "      $n"; done
+        (( ${#YEARS[@]} )) || die "no year folder recognised: use --year-folders REGEX"
+        echo "   Check these two lists: if a folder is in the wrong one, use --year-folders."
     fi
 
     # hash cache written by the normal runs (format: size|mtime  sha256  key  path)
@@ -194,10 +258,13 @@ link_duplicates() {
         f="${line%%$'\t'*}"; meta="${line#*$'\t'}"
         IFS='|' read -r sz mt ino dev <<< "$meta"
         (( sz > 0 )) || continue
-        FILES+=("$f"); F_SIZE["$f"]=$sz; F_STAMP["$f"]="$sz|${mt%.*}"; F_INODE["$f"]="$dev:$ino"
+        n="${f#"$DEST"/}"; top=""; [[ "$n" == */* ]] && top="${n%%/*}"
+        [[ "$DEDUPE" != link && -z "$top" ]] && continue          # files at the archive root
+        FILES+=("$f"); F_SIZE["$f"]=$sz; F_STAMP["$f"]="$sz|${mt%.*}"; F_INODE["$f"]="$dev:$ino"; F_TOP["$f"]="$top"
         BYSIZE["$dev|$sz"]=$(( ${BYSIZE["$dev|$sz"]:-0} + 1 ))
     done < <(find "$DEST" -mindepth 1 -path "$DEST/_*" -prune -o -type f ! -iname '*.json' \
                   ! -name '*.partial.*' -printf '%p\t%s|%T@|%i|%D\0' | csort)
+    echo
     info "Files in the archive (excluding .json and special folders): ${#FILES[@]}"
 
     # 2) hash only files that share their size with another file (cache when possible)
@@ -205,76 +272,126 @@ link_duplicates() {
         k="${F_INODE[$f]%%:*}|${F_SIZE[$f]}"
         (( ${BYSIZE[$k]} > 1 )) || continue
         if [[ "${L_STAMP[$f]:-}" == "${F_STAMP[$f]}" && -n "${L_HASH[$f]:-}" ]]; then h="${L_HASH[$f]}"
-        else h="$(sha256sum < "$f" | cut -c1-64)"; hashed=$((hashed+1)); fi
+        else h="$(sha256sum < "$f" | cut -c1-64)"; fi
         k="$k|$h"
         [[ -n "${GROUP[$k]+x}" ]] || GKEYS+=("$k")
         GROUP["$k"]+="$f"$'\n'
     done
 
-    # 3) plan: the first file of each group (byte order) is kept, the others are linked to it
+    # 3) plan
     for k in "${GKEYS[@]}"; do
         mapfile -t list <<< "${GROUP[$k]%$'\n'}"
         (( ${#list[@]} > 1 )) || continue
-        master="${list[0]}"; m_ino="${F_INODE[$master]}"
-        seen=(); seen["$m_ino"]=1; cnt=0
-        for f in "${list[@]:1}"; do
-            [[ "${F_INODE[$f]}" == "$m_ino" ]] && continue       # already linked
+        keep=(); drop=()
+        if [[ "$DEDUPE" == link ]]; then
+            keep=("${list[0]}"); drop=("${list[@]:1}")
+        else
+            for f in "${list[@]}"; do
+                if [[ -n "${IS_YEAR[${F_TOP[$f]}]:-}" ]]; then
+                    [[ "$DEDUPE" == keep-albums ]] && drop+=("$f") || keep+=("$f")
+                else
+                    [[ "$DEDUPE" == keep-albums ]] && keep+=("$f") || drop+=("$f")
+                fi
+            done
+            # copies left in more than one folder (e.g. two albums): not handled by this mode
+            tops=(); for f in "${keep[@]}"; do tops["${F_TOP[$f]}"]=1; done
+            (( ${#tops[@]} > 1 )) && multi=$((multi+1))
+            if (( ${#keep[@]} == 0 )); then
+                tops=(); for f in "${drop[@]}"; do tops["${F_TOP[$f]}"]=1; done
+                (( ${#tops[@]} > 1 )) && multi=$((multi+1))
+                continue
+            fi
+        fi
+        (( ${#drop[@]} )) || continue
+        master="${keep[0]}"; m_ino="${F_INODE[$master]}"
+        seen=(); for f in "${keep[@]}"; do seen["${F_INODE[$f]}"]=1; done
+        cnt=0
+        for f in "${drop[@]}"; do
+            [[ "$DEDUPE" == link && "${F_INODE[$f]}" == "$m_ino" ]] && continue   # already linked
             PLAN_M+=("$master"); PLAN_D+=("$f"); cnt=$((cnt+1))
             if [[ -z "${seen[${F_INODE[$f]}]+x}" ]]; then
                 seen["${F_INODE[$f]}"]=1; saved=$((saved + ${F_SIZE[$f]}))
+            fi
+            if [[ "$DEDUPE" != link ]]; then
+                while IFS= read -r -d '' sc; do nside=$((nside+1)); done < <(sidecars_of "$f")
             fi
         done
         (( cnt )) && groups=$((groups+1))
     done
 
     echo
-    info "Files present in more than one folder: $groups"
-    info "Copies to replace with hard links:     ${#PLAN_D[@]}"
-    info "Disk space recovered:                  $(human "$saved")"
+    info "Photos/videos present in more than one folder: $groups"
+    if [[ "$DEDUPE" == link ]]; then
+        info "Copies to replace with hard links:     ${#PLAN_D[@]}"
+        info "Disk space recovered:                  $(human "$saved")"
+    else
+        info "Copies to set aside:                   ${#PLAN_D[@]}  (+ $nside .json sidecars)"
+        info "Disk space recovered:                  $(human "$saved")  (once you empty _duplicates/folders/)"
+        (( multi )) && info "Still in more than one $( [[ $DEDUPE == keep-albums ]] && echo album || echo year\ folder ) afterwards: $multi (use '--dedupe-folders link' for those)"
+    fi
     if (( ${#PLAN_D[@]} == 0 )); then info "Nothing to do."; return 0; fi
 
     if (( ! APPLY )); then
         echo; echo "  Examples:"
         for i in "${!PLAN_D[@]}"; do
             (( i < 10 )) || break
-            printf '    %s\n      = %s\n' "${PLAN_D[$i]#"$DEST"/}" "${PLAN_M[$i]#"$DEST"/}"
+            if [[ "$DEDUPE" == link ]]; then printf '    %s\n      = %s\n' "${PLAN_D[$i]#"$DEST"/}" "${PLAN_M[$i]#"$DEST"/}"
+            else printf '    set aside: %s\n      kept in: %s\n' "${PLAN_D[$i]#"$DEST"/}" "${PLAN_M[$i]#"$DEST"/}"; fi
         done
         echo
-        info "Dry run completed. Run again with --link-duplicates --apply to link them."
+        info "Dry run completed. Run again adding --apply to do it."
         return 0
     fi
 
     echo
-    echo "${BLD}Replace ${#PLAN_D[@]} identical copies with hard links?${RST} Type YES (upper case) to continue:"
+    if [[ "$DEDUPE" == link ]]; then echo "${BLD}Replace ${#PLAN_D[@]} identical copies with hard links?${RST} Type YES (upper case) to continue:"
+    else echo "${BLD}Move ${#PLAN_D[@]} copies (and their .json) to _duplicates/folders/?${RST} Type YES (upper case) to continue:"; fi
     read -r answer </dev/tty
     [[ "$answer" == "YES" ]] || die "cancelled, no file was touched"
 
     mkdir -p "$DEST/_log"
-    local llog="$DEST/_log/link_$(date +%Y%m%d_%H%M%S).tsv"
-    printf 'action\tfile\tlinked_to\tnote\n' > "$llog"
+    local llog="$DEST/_log/dedupe_${DEDUPE}_$(date +%Y%m%d_%H%M%S).tsv"
+    printf 'action\tfile\tdestination\tnote\n' > "$llog"
 
     for i in "${!PLAN_D[@]}"; do
         master="${PLAN_M[$i]}"; f="${PLAN_D[$i]}"
-        if ! cmp -s -- "$master" "$f"; then
-            err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "content differs, skipped" >> "$llog"; continue
+        if [[ ! -f "$master" || ! -f "$f" ]] || ! cmp -s -- "$master" "$f"; then
+            err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "kept copy missing or different, skipped" >> "$llog"; continue
         fi
-        tmp="$(dirname "$f")/.link.$$.tmp"; CUR_TMP="$tmp"
-        if ! ln -- "$master" "$tmp" 2>/dev/null; then
-            err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "hard link failed" >> "$llog"
-            (( done_ == 0 )) && die "cannot create hard links in $DEST (filesystem without hard-link support?). Nothing was changed."
-            continue
-        fi
-        if mv -f -- "$tmp" "$f" && [[ "$(stat -c %i -- "$f")" == "$(stat -c %i -- "$master")" ]]; then
-            done_=$((done_+1)); printf 'LINKED\t%s\t%s\t\n' "$f" "$master" >> "$llog"
-            [[ -n "${L_HASH[$f]:-}" ]] && L_STAMP["$f"]="$(stat -c '%s|%Y' -- "$master")"
+        if [[ "$DEDUPE" == link ]]; then
+            tmp="$(dirname "$f")/.link.$$.tmp"; CUR_TMP="$tmp"
+            if ! ln -- "$master" "$tmp" 2>/dev/null; then
+                err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "hard link failed" >> "$llog"
+                (( done_ == 0 )) && die "cannot create hard links in $DEST (filesystem without hard-link support?). Nothing was changed."
+                continue
+            fi
+            if mv -f -- "$tmp" "$f" && [[ "$(stat -c %i -- "$f")" == "$(stat -c %i -- "$master")" ]]; then
+                done_=$((done_+1)); printf 'LINKED\t%s\t%s\t\n' "$f" "$master" >> "$llog"
+                [[ -n "${L_HASH[$f]:-}" ]] && L_STAMP["$f"]="$(stat -c '%s|%Y' -- "$master")"
+            else
+                rm -f -- "$tmp"; err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "rename failed" >> "$llog"
+            fi
+            CUR_TMP=""
         else
-            rm -f -- "$tmp"; err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "rename failed" >> "$llog"
+            local -a scs=()
+            mapfile -d '' -t scs < <(sidecars_of "$f")
+            q="$(dfree "$DEST/_duplicates/folders/${f#"$DEST"/}")"
+            mkdir -p -- "$(dirname "$q")"
+            if mv -n -- "$f" "$q" && [[ -e "$q" && ! -e "$f" ]]; then
+                done_=$((done_+1)); printf 'SET_ASIDE\t%s\t%s\tkept in: %s\n' "$f" "$q" "$master" >> "$llog"
+                for sc in "${scs[@]}"; do
+                    q="$(dfree "$DEST/_duplicates/folders/${sc#"$DEST"/}")"
+                    if mv -n -- "$sc" "$q" && [[ -e "$q" ]]; then printf 'SIDECAR\t%s\t%s\t\n' "$sc" "$q" >> "$llog"
+                    else err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$sc" "$q" "sidecar not moved" >> "$llog"; fi
+                done
+            else
+                err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$q" "move failed" >> "$llog"
+            fi
         fi
-        CUR_TMP=""
         (( (i+1) % 500 == 0 )) && printf '   %d / %d\n' "$((i+1))" "${#PLAN_D[@]}"
     done
 
-    # keep the cache in step (only entries it already had)
+    # keep the cache in step (only entries it already had and that still exist)
     if [[ -f "$cache" ]]; then
         local ctmp="$cache.new.$$"
         { for cpp in "${!L_HASH[@]}"; do
@@ -286,16 +403,22 @@ link_duplicates() {
 
     echo
     echo "${BLD}================ SUMMARY ================${RST}"
-    printf '  Copies replaced with hard links:   %d\n' "$done_"
+    if [[ "$DEDUPE" == link ]]; then
+        printf '  Copies replaced with hard links:   %d\n' "$done_"
+        echo   "  Disk space recovered:              about $(human "$saved")"
+    else
+        printf '  Copies set aside:                  %d\n' "$done_"
+        echo   "  Disk space recoverable:            about $(human "$saved")"
+        echo   "  They are in $DEST/_duplicates/folders/: check them, then delete that folder to free the space."
+    fi
     printf '  Errors:                            %d\n' "$err"
-    echo   "  Disk space recovered:              about $(human "$saved")"
     echo   "  Log: $llog"
     echo
-    if (( err )); then warn "some copies were not linked (see ERROR in the log); they are untouched."; return 1; fi
-    info "Done. Run --link-duplicates again after each update of the archive."
+    if (( err )); then warn "some files were not processed (see ERROR in the log); they are untouched."; return 1; fi
+    info "Done. Run --dedupe-folders again after each update of the archive."
 }
 
-if (( LINK )); then link_duplicates; exit $?; fi
+if [[ -n "$DEDUPE" ]]; then dedupe_folders; exit $?; fi
 
 [[ "$DEST" != "$SRC_ROOT" ]] || die "source and archive cannot be the same folder"
 case "$SRC_ROOT/" in "$DEST/"*) die "the source is inside the archive" ;; esac

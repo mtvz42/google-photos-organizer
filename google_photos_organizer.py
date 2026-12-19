@@ -39,6 +39,9 @@ IMAGE_EXT = (".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".tif",
 VIDEO_EXT = (".mp4", ".m4v", ".mov", ".qt", ".3gp", ".3g2", ".mkv", ".avi", ".mts", ".m2ts",
              ".wmv", ".webm", ".mpg", ".mpeg")
 SPECIAL_DIRS = ("_duplicates", "_to_review", "_log", "_index")
+# Takeout year folders, depending on the account language (matched case-insensitively)
+DEFAULT_YEAR_RE = r"^(photos from|foto da|fotos de|fotos von|photos de|foto.s uit|zdjęcia z) (19|20)[0-9]{2}$"
+SIDECAR_N_RE = re.compile(r"^(.*)(\([0-9]+\))(\.[^.]+)$")
 
 TTY = sys.stdout.isatty()
 RED, GRN, YLW, BLD, RST = (("\033[31m", "\033[32m", "\033[33m", "\033[1m", "\033[0m")
@@ -671,11 +674,48 @@ class Organizer:
             self.T[k] += c[k]
         self.save_cache()
 
-    # -------------------------------------------------------- link duplicates
-    def run_link(self):
-        """--link-duplicates: replace byte-identical copies inside the archive
-        with hard links (same behaviour as the bash version)."""
+    # ---------------------------------------------------------- dedupe folders
+    @staticmethod
+    def dfree(p):
+        """First free name for p (name__2.ext, name__3.ext, ...) on disk."""
+        if not os.path.lexists(p):
+            return p
+        d, name = os.path.split(p)
+        base, ext = name, ""
+        if "." in name:
+            b, e = name.rsplit(".", 1)
+            if b:
+                base, ext = b, "." + e
+        i = 2
+        while os.path.lexists(os.path.join(d, f"{base}__{i}{ext}")):
+            i += 1
+        return os.path.join(d, f"{base}__{i}{ext}")
+
+    @staticmethod
+    def sidecars_of(f):
+        """.json sidecars of a photo, in the same folder (same rules as the bash version)."""
+        d, n = os.path.split(f)
+        out = []
+        cands = [os.path.join(d, n + ".json")]
+        try:
+            cands += sorted((os.path.join(d, x) for x in os.listdir(d)
+                             if x.startswith(n + ".") and x.endswith(".json") and x != n + ".json"), key=bkey)
+        except OSError:
+            pass
+        for c in cands:
+            if os.path.isfile(c):
+                out.append(c)
+        m = SIDECAR_N_RE.match(n)
+        if m:                                   # IMG(1).jpg -> IMG.jpg(1).json
+            c = os.path.join(d, m.group(1) + m.group(3) + m.group(2) + ".json")
+            if os.path.isfile(c):
+                out.append(c)
+        return out
+
+    def run_dedupe(self):
+        """--dedupe-folders link|keep-albums|keep-years (same behaviour as the bash version)."""
         a = self.a
+        mode = a.dedupe_folders
         if not os.path.isdir(a.source):
             raise Fatal(f"source folder does not exist: {a.source}")
         src = os.path.realpath(a.source)
@@ -683,17 +723,49 @@ class Organizer:
         dest = self.dest
         if not os.path.isdir(dest):
             raise Fatal(f"archive not found: {dest} (use -d)")
+        try:
+            year_re = re.compile(a.year_folders, re.IGNORECASE)
+        except re.error as e:
+            raise Fatal(f"invalid --year-folders expression: {e}")
+
         info(f"Archive: {dest}")
-        info(f"Mode: {BLD}LINK DUPLICATES{RST}" if a.apply else
-             f"Mode: {BLD}DRY RUN{RST} of --link-duplicates (no file will be touched)")
-        if a.apply:
-            self.mode = "link"
+        info({"link": f"Operation: {BLD}link{RST} (identical copies in different folders become hard links)",
+              "keep-albums": f"Operation: {BLD}keep-albums{RST} (keep the album copy, set aside the copies "
+                             "in the year folders)",
+              "keep-years": f"Operation: {BLD}keep-years{RST} (keep the year-folder copy, set aside the copies "
+                            "in the albums)"}[mode])
+        if not a.apply:
+            info(f"Mode: {BLD}DRY RUN{RST} (no file will be touched)")
+        else:
             self.lock_dir = os.path.join(os.path.dirname(dest), "." + os.path.basename(dest) + ".lock")
             try:
                 os.mkdir(self.lock_dir)
             except FileExistsError:
                 path, self.lock_dir = self.lock_dir, None
                 raise Fatal(f"another run seems to be in progress (remove {path} if that is not the case)")
+
+        is_year = set()
+        if mode != "link":
+            years, albums = [], []
+            for n in subdirs(dest):
+                if n.startswith("_"):
+                    continue
+                if year_re.search(n):
+                    years.append(n)
+                    is_year.add(n)
+                else:
+                    albums.append(n)
+            print()
+            info(f"Year folders recognised ({len(years)}):")
+            for n in years:
+                print(f"      {n}")
+            info(f"Album folders ({len(albums)}):")
+            for n in albums:
+                print(f"      {n}")
+            if not years:
+                raise Fatal("no year folder recognised: use --year-folders REGEX")
+            print("   Check these two lists: if a folder is in the wrong one, use --year-folders.")
+
         self.load_cache()
 
         # 1) all files of the archive, in byte order (special "_" folders and .json excluded)
@@ -705,57 +777,86 @@ class Organizer:
                 p = os.path.join(dirpath, fn)
                 if fn.lower().endswith(".json") or ".partial." in fn or os.path.islink(p) or not os.path.isfile(p):
                     continue
+                rel = os.path.relpath(p, dest)
+                top = rel.split(os.sep, 1)[0] if os.sep in rel else ""
+                if mode != "link" and not top:
+                    continue
                 st = os.stat(p)
                 if st.st_size == 0:
                     continue
                 files.append(p)
-                info_of[p] = (st.st_size, f"{st.st_size}|{int(st.st_mtime)}", (st.st_dev, st.st_ino))
+                info_of[p] = (st.st_size, f"{st.st_size}|{int(st.st_mtime)}", (st.st_dev, st.st_ino), top)
                 k = (st.st_dev, st.st_size)
                 bysize[k] = bysize.get(k, 0) + 1
         files.sort(key=bkey)
+        print()
         info(f"Files in the archive (excluding .json and special folders): {len(files)}")
 
         # 2) hash only files that share their size with another file (cache when possible)
         groups, gkeys = {}, []
         for f in files:
-            size, stamp, (dev, ino) = info_of[f]
+            size, stamp, (dev, _ino), _top = info_of[f]
             if bysize[(dev, size)] < 2:
                 continue
-            if self.C_STAMP.get(f) == stamp and self.C_HASH.get(f):
-                h = self.C_HASH[f]
-            else:
-                h = hash_of(f)
+            h = self.C_HASH[f] if self.C_STAMP.get(f) == stamp and self.C_HASH.get(f) else hash_of(f)
             k = (dev, size, h)
             if k not in groups:
                 groups[k] = []
                 gkeys.append(k)
             groups[k].append(f)
 
-        # 3) plan: the first file of each group is kept, the others are linked to it
-        plan, ngroups, saved = [], 0, 0
+        # 3) plan
+        plan, ngroups, saved, multi, nside = [], 0, 0, 0, 0
         for k in gkeys:
             lst = groups[k]
             if len(lst) < 2:
                 continue
-            master = lst[0]
+            if mode == "link":
+                keep, drop = [lst[0]], lst[1:]
+            else:
+                keep, drop = [], []
+                for f in lst:
+                    in_year = info_of[f][3] in is_year
+                    if (mode == "keep-albums") == in_year:
+                        drop.append(f)
+                    else:
+                        keep.append(f)
+                if len({info_of[f][3] for f in keep}) > 1:
+                    multi += 1
+                if not keep:
+                    if len({info_of[f][3] for f in drop}) > 1:
+                        multi += 1
+                    continue
+            if not drop:
+                continue
+            master = keep[0]
             m_ino = info_of[master][2]
-            seen, cnt = {m_ino}, 0
-            for f in lst[1:]:
-                ino = info_of[f][2]
-                if ino == m_ino:
+            seen = {info_of[f][2] for f in keep}
+            cnt = 0
+            for f in drop:
+                if mode == "link" and info_of[f][2] == m_ino:
                     continue
                 plan.append((master, f))
                 cnt += 1
-                if ino not in seen:
-                    seen.add(ino)
+                if info_of[f][2] not in seen:
+                    seen.add(info_of[f][2])
                     saved += info_of[f][0]
+                if mode != "link":
+                    nside += len(self.sidecars_of(f))
             if cnt:
                 ngroups += 1
 
         print()
-        info(f"Files present in more than one folder: {ngroups}")
-        info(f"Copies to replace with hard links:     {len(plan)}")
-        info(f"Disk space recovered:                  {human(saved)}")
+        info(f"Photos/videos present in more than one folder: {ngroups}")
+        if mode == "link":
+            info(f"Copies to replace with hard links:     {len(plan)}")
+            info(f"Disk space recovered:                  {human(saved)}")
+        else:
+            info(f"Copies to set aside:                   {len(plan)}  (+ {nside} .json sidecars)")
+            info(f"Disk space recovered:                  {human(saved)}  (once you empty _duplicates/folders/)")
+            if multi:
+                where = "album" if mode == "keep-albums" else "year folder"
+                info(f"Still in more than one {where} afterwards: {multi} (use '--dedupe-folders link' for those)")
         if not plan:
             info("Nothing to do.")
             return 0
@@ -763,14 +864,21 @@ class Organizer:
             print()
             print("  Examples:")
             for master, f in plan[:10]:
-                print(f"    {os.path.relpath(f, dest)}\n      = {os.path.relpath(master, dest)}")
+                if mode == "link":
+                    print(f"    {os.path.relpath(f, dest)}\n      = {os.path.relpath(master, dest)}")
+                else:
+                    print(f"    set aside: {os.path.relpath(f, dest)}\n      kept in: {os.path.relpath(master, dest)}")
             print()
-            info("Dry run completed. Run again with --link-duplicates --apply to link them.")
+            info("Dry run completed. Run again adding --apply to do it.")
             return 0
 
         print()
-        print(f"{BLD}Replace {len(plan)} identical copies with hard links?{RST} Type YES (upper case) to continue:",
-              flush=True)
+        if mode == "link":
+            print(f"{BLD}Replace {len(plan)} identical copies with hard links?{RST} Type YES (upper case) to continue:",
+                  flush=True)
+        else:
+            print(f"{BLD}Move {len(plan)} copies (and their .json) to _duplicates/folders/?{RST} "
+                  "Type YES (upper case) to continue:", flush=True)
         try:
             with open("/dev/tty") as tty:
                 answer = tty.readline().strip()
@@ -780,60 +888,91 @@ class Organizer:
             raise Fatal("cancelled, no file was touched")
 
         os.makedirs(os.path.join(dest, "_log"), exist_ok=True)
-        llog = os.path.join(dest, "_log", f"link_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tsv")
+        llog = os.path.join(dest, "_log", f"dedupe_{mode}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tsv")
         done = err = 0
         with open(llog, "w", encoding="utf-8", errors="surrogateescape") as lf:
-            lf.write("action\tfile\tlinked_to\tnote\n")
+            lf.write("action\tfile\tdestination\tnote\n")
             for i, (master, f) in enumerate(plan, 1):
-                if not filecmp.cmp(master, f, shallow=False):
+                if not (os.path.isfile(master) and os.path.isfile(f) and filecmp.cmp(master, f, shallow=False)):
                     err += 1
-                    lf.write(f"ERROR\t{f}\t{master}\tcontent differs, skipped\n")
+                    lf.write(f"ERROR\t{f}\t{master}\tkept copy missing or different, skipped\n")
                     continue
-                tmp = os.path.join(os.path.dirname(f), f".link.{os.getpid()}.tmp")
-                self.cur_tmp = tmp
-                try:
-                    os.link(master, tmp)
-                except OSError:
-                    err += 1
-                    lf.write(f"ERROR\t{f}\t{master}\thard link failed\n")
-                    if done == 0:
-                        raise Fatal(f"cannot create hard links in {dest} "
-                                    "(filesystem without hard-link support?). Nothing was changed.")
-                    continue
-                try:
-                    os.replace(tmp, f)
-                    ok = os.stat(f).st_ino == os.stat(master).st_ino
-                except OSError:
-                    ok = False
-                if ok:
-                    done += 1
-                    lf.write(f"LINKED\t{f}\t{master}\t\n")
-                    if self.C_HASH.get(f):
-                        self.C_STAMP[f] = self.stamp(master)
+                if mode == "link":
+                    tmp = os.path.join(os.path.dirname(f), f".link.{os.getpid()}.tmp")
+                    self.cur_tmp = tmp
+                    try:
+                        os.link(master, tmp)
+                    except OSError:
+                        err += 1
+                        lf.write(f"ERROR\t{f}\t{master}\thard link failed\n")
+                        if done == 0:
+                            raise Fatal(f"cannot create hard links in {dest} "
+                                        "(filesystem without hard-link support?). Nothing was changed.")
+                        continue
+                    try:
+                        os.replace(tmp, f)
+                        ok = os.stat(f).st_ino == os.stat(master).st_ino
+                    except OSError:
+                        ok = False
+                    if ok:
+                        done += 1
+                        lf.write(f"LINKED\t{f}\t{master}\t\n")
+                        if self.C_HASH.get(f):
+                            self.C_STAMP[f] = self.stamp(master)
+                    else:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                        err += 1
+                        lf.write(f"ERROR\t{f}\t{master}\trename failed\n")
+                    self.cur_tmp = None
                 else:
-                    if os.path.exists(tmp):
-                        os.remove(tmp)
-                    err += 1
-                    lf.write(f"ERROR\t{f}\t{master}\trename failed\n")
-                self.cur_tmp = None
+                    scs = self.sidecars_of(f)
+                    q = self.dfree(os.path.join(dest, "_duplicates", "folders", os.path.relpath(f, dest)))
+                    try:
+                        os.makedirs(os.path.dirname(q), exist_ok=True)
+                        if os.path.lexists(q):
+                            raise OSError("destination exists")
+                        os.rename(f, q)
+                        ok = os.path.exists(q) and not os.path.exists(f)
+                    except OSError:
+                        ok = False
+                    if not ok:
+                        err += 1
+                        lf.write(f"ERROR\t{f}\t{q}\tmove failed\n")
+                        continue
+                    done += 1
+                    lf.write(f"SET_ASIDE\t{f}\t{q}\tkept in: {master}\n")
+                    for sc in scs:
+                        qs = self.dfree(os.path.join(dest, "_duplicates", "folders", os.path.relpath(sc, dest)))
+                        try:
+                            os.rename(sc, qs)
+                            lf.write(f"SIDECAR\t{sc}\t{qs}\t\n")
+                        except OSError:
+                            err += 1
+                            lf.write(f"ERROR\t{sc}\t{qs}\tsidecar not moved\n")
                 if i % 500 == 0:
                     print(f"   {i} / {len(plan)}", flush=True)
 
         if os.path.isfile(self.cache_file):     # keep the cache in step (only entries it already had)
-            self.mode = "link"
+            self.mode = "dedupe"
             self.save_cache()
 
         print()
         print(f"{BLD}================ SUMMARY ================{RST}")
-        print(f"  Copies replaced with hard links:   {done}")
+        if mode == "link":
+            print(f"  Copies replaced with hard links:   {done}")
+            print(f"  Disk space recovered:              about {human(saved)}")
+        else:
+            print(f"  Copies set aside:                  {done}")
+            print(f"  Disk space recoverable:            about {human(saved)}")
+            print(f"  They are in {dest}/_duplicates/folders/: check them, then delete that folder to free the space.")
         print(f"  Errors:                            {err}")
-        print(f"  Disk space recovered:              about {human(saved)}")
         print(f"  Log: {llog}")
         print()
         if err:
-            warn("some copies were not linked (see ERROR in the log); they are untouched.")
+            warn("some files were not processed (see ERROR in the log); they are untouched.")
             return 1
-        info("Done. Run --link-duplicates again after each update of the archive.")
+        info("Done. Run --dedupe-folders again after each update of the archive.")
         return 0
 
     # ------------------------------------------------------------------ main
@@ -915,8 +1054,8 @@ def parse_args(argv=None):
                "  %(prog)s -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos            # dry run\n"
                "  %(prog)s -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos --copy\n"
                "  %(prog)s -s ~/Downloads/backup_2027 -d ~/Pictures/GooglePhotos --copy # update\n"
-               "  %(prog)s -d ~/Pictures/GooglePhotos --link-duplicates           # save space (dry run)\n"
-               "  %(prog)s -d ~/Pictures/GooglePhotos --link-duplicates --apply",
+               "  %(prog)s -d ~/Pictures/GooglePhotos --dedupe-folders link         # dry run\n"
+               "  %(prog)s -d ~/Pictures/GooglePhotos --dedupe-folders link --apply",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-s", dest="source", default=".", metavar="DIR",
                    help="folder containing the takeout-* archives and/or the albums downloaded by hand (default: .)")
@@ -934,17 +1073,22 @@ def parse_args(argv=None):
                    help="do not compare photo/video content (faster, more doubtful cases)")
     p.add_argument("--takeout-name", default="", metavar="NAME",
                    help='name of the photos folder inside Takeout/, if not auto-detected (e.g. "Google Photos")')
-    p.add_argument("--link-duplicates", action="store_true",
-                   help="separate operation on an existing archive (-d): replace identical copies of the same "
-                        "file in different folders (e.g. an album and \"Photos from <year>\") with hard links, "
-                        "so each photo uses disk space only once. Dry run unless --apply is given")
-    p.add_argument("--apply", action="store_true", help="execute --link-duplicates for real")
+    p.add_argument("--dedupe-folders", choices=("link", "keep-albums", "keep-years"), metavar="MODE",
+                   help="separate operation on an existing archive (-d), for photos stored in more than one "
+                        "folder (e.g. an album and \"Photos from <year>\"). link: identical copies become hard "
+                        "links; keep-albums: set aside the copies in the year folders; keep-years: set aside the "
+                        "copies in the albums. Copies set aside go to <archive>/_duplicates/folders/. "
+                        "Dry run unless --apply is given")
+    p.add_argument("--apply", action="store_true", help="execute --dedupe-folders for real")
+    p.add_argument("--year-folders", default=DEFAULT_YEAR_RE, metavar="REGEX",
+                   help="regular expression (case-insensitive) recognising the year folders, "
+                        "if the default one does not match yours")
     a = p.parse_args(argv)
     a.mode = a.mode or "dry"
-    if a.apply and not a.link_duplicates:
-        p.error("--apply is only used together with --link-duplicates")
-    if a.link_duplicates and a.mode != "dry":
-        p.error("--link-duplicates cannot be combined with --copy or --move")
+    if a.apply and not a.dedupe_folders:
+        p.error("--apply is only used together with --dedupe-folders")
+    if a.dedupe_folders and a.mode != "dry":
+        p.error("--dedupe-folders cannot be combined with --copy or --move")
     return a
 
 
@@ -955,7 +1099,7 @@ def main(argv=None):
     args = parse_args(argv)
     org = Organizer(args)
     try:
-        return org.run_link() if args.link_duplicates else org.run()
+        return org.run_dedupe() if args.dedupe_folders else org.run()
     except Fatal as e:
         print(f"{RED}ERROR:{RST} {e}", file=sys.stderr)
         return 1

@@ -136,9 +136,19 @@ example in `Paris 2019/` and in `Photos from 2019/`. This is intentional:
   mean deleting something, and the script never does that on its own.
 
 The downside is disk space: a photo that is in an album is stored two or more
-times. If that matters to you, run `--link-duplicates` (see
-[step 6](#6-optional-save-disk-space-with-hard-links)). It keeps every folder
-complete and makes every photo use disk space only once.
+times. You can choose what to do about it with `--dedupe-folders`
+([step 6](#6-optional-photos-in-more-than-one-folder)):
+
+| Choice | Option | Albums | Year folders | Disk space |
+|---|---|---|---|---|
+| Leave everything as it is | *(default)* | complete | complete | used once per copy |
+| Hard links | `--dedupe-folders link` | complete | complete | used **once** |
+| Keep only the album copy | `--dedupe-folders keep-albums` | complete | photos that are in an album are removed | used once\* |
+| Keep only the year-folder copy | `--dedupe-folders keep-years` | your own photos are removed (photos of other people stay) | complete | used once\* |
+
+\* Once you delete `_duplicates/folders/`, where the removed copies are set
+aside. A photo that is in two or more albums keeps one copy per album: use
+`link` for those.
 
 ### Special folders in the archive
 
@@ -146,7 +156,7 @@ complete and makes every photo use disk space only once.
 |---|---|
 | `_to_review/` | Doubtful cases (rule 4). Check them by hand: move the ones to keep into their album and the others into `_rejected/`. |
 | `_rejected/` | Files you do not want. Future runs recognise them by content and **never propose them again**. |
-| `_duplicates/` | Only with `--move`: duplicates are set aside here, never deleted. |
+| `_duplicates/` | Duplicates set aside, never deleted: by `--move`, and by `--dedupe-folders keep-albums/keep-years` (in `_duplicates/folders/`). |
 | `_index/` | Hash cache (`cache.tsv`). Makes updates fast. Safe to delete: it is rebuilt. |
 | `_log/` | One TSV log per run, listing every decision. |
 
@@ -320,34 +330,44 @@ Only files the archive does not have yet are added. Photos you deleted from
 Google in the meantime stay in your archive. The hash cache makes this fast
 even for large archives, because only new or modified files are read.
 
-### 6. Optional: save disk space with hard links
+### 6. Optional: photos in more than one folder
 
 As explained in [The same photo in several folders](#the-same-photo-in-several-folders),
-a photo that belongs to an album is stored more than once. `--link-duplicates`
-is a separate operation on an existing archive. It replaces the identical
-copies with **hard links**: the file keeps appearing in every folder, but its
-data is stored on disk only once.
+a photo that belongs to an album is stored more than once. By default nothing
+is done about it. If you prefer, `--dedupe-folders` is a separate operation on
+an existing archive with three modes:
 
 ```bash
-# dry run: shows how many copies would be linked and how much space is recovered
-./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates
-# do it (asks you to type YES)
-./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates --apply
+# dry run: shows what would change and how much disk space is recovered
+./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --dedupe-folders link
+./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --dedupe-folders keep-albums
+./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --dedupe-folders keep-years
+# do it: add --apply (asks you to type YES)
+./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --dedupe-folders link --apply
 ```
 
-How it works:
+**Common rules for the three modes**
 
-- Only files that are **identical byte by byte** are linked. Each pair is
-  compared again just before linking.
+- Only files that are **identical byte by byte** are considered. Before each
+  change, the script checks again that the copy being kept exists and is
+  identical.
+- `.json` files and the special `_` folders are never handled on their own.
+- Run it again after each update of the archive, because new files arrive as
+  normal copies.
+- Every change is listed in `_log/dedupe_<mode>_<timestamp>.tsv`.
+
+#### `link`: hard links
+
+The identical copies are replaced with **hard links**: the file keeps
+appearing in every folder, but its data is stored on disk only once. Albums and
+year folders both stay complete.
+
 - The first copy (in alphabetical order of the path) is kept. The others are
   replaced by a link to it in a single atomic step: the link is created under
   a temporary name and then renamed over the copy, so no file is missing even
   for a moment.
-- `.json` files and the special `_` folders are left alone.
 - If the disk does not support hard links (e.g. FAT32/exFAT, common on
   external drives), the script stops at the first attempt and changes nothing.
-- The links are listed in `_log/link_<timestamp>.tsv`.
-- Run it again after each update: the new files are added as normal copies.
 
 Good to know about hard links:
 
@@ -359,6 +379,36 @@ Good to know about hard links:
   links, such as `rsync -aH` or `cp -a`. Otherwise every link becomes a full
   copy again on the destination disk. The same applies to many backup and
   cloud-sync programs.
+
+#### `keep-albums` and `keep-years`: keep a single copy
+
+Only one copy is kept and the others are **set aside**. They are moved, together
+with their `.json` sidecar, to `_duplicates/folders/<original path>`. Nothing
+is deleted: the disk space is freed when you delete `_duplicates/folders/`
+yourself, after checking it.
+
+- **`keep-albums`** keeps the photo in its album and sets aside the copy in
+  `Photos from <year>`. Year folders then contain only the photos that are in
+  no album.
+- **`keep-years`** keeps the photo in `Photos from <year>` and sets aside the
+  copies in the albums. Albums then contain only the photos that are not in a
+  year folder, which in practice are the photos added by other people to
+  shared albums.
+- A photo that is in two or more albums and in no year folder (or the other
+  way round) is not touched. The dry run tells you how many there are; you can
+  run `--dedupe-folders link` afterwards for those.
+
+The script needs to tell year folders from albums. It recognises the names
+Takeout uses in several languages (`Photos from 2019`, `Foto da 2019`,
+`Fotos de 2019`, `Fotos von 2019`, `Photos de 2019`, …), so an album called
+`London 2025` is not mistaken for one. **The dry run prints the two lists**:
+check them before using `--apply`. If your year folders have different names,
+pass a regular expression with `--year-folders`, for example
+`--year-folders '^Bilder aus (19|20)[0-9]{2}$'` (case-insensitive).
+
+Note: the normal run does not remember this choice. If a new Takeout contains
+again a copy that you had set aside, it is added again: run the same
+`--dedupe-folders` mode after each update.
 
 ### Options
 
@@ -372,8 +422,9 @@ Good to know about hard links:
 | `--skip-trash` | Ignore the Takeout trash folder (`Trash`, `Cestino`, `Papelera`…) |
 | `--no-content` | Do not compare photo/video content (faster, more files in `_to_review/`) |
 | `--takeout-name NAME` | Name of the photos folder inside `Takeout/` if it is not detected |
-| `--link-duplicates` | Separate operation on the archive (`-d`): replace identical copies in different folders with hard links ([step 6](#6-optional-save-disk-space-with-hard-links)). Dry run unless `--apply` is given |
-| `--apply` | Execute `--link-duplicates` for real |
+| `--dedupe-folders MODE` | Separate operation on the archive (`-d`) for photos stored in more than one folder: `link`, `keep-albums` or `keep-years` ([step 6](#6-optional-photos-in-more-than-one-folder)). Dry run unless `--apply` is given |
+| `--apply` | Execute `--dedupe-folders` for real |
+| `--year-folders REGEX` | Regular expression (case-insensitive) recognising the year folders, if the default one does not match yours |
 | `-h`, `--help` | Help |
 
 ### Log format
@@ -391,8 +442,11 @@ Each run writes a TSV file with the columns `action`, `source`, `destination`,
 | `TO_REVIEW` / `TO_REVIEW_ALREADY_THERE` | Doubtful case, copied to `_to_review/` |
 | `ERROR` | Something went wrong; the source file is left where it was |
 
-`--link-duplicates --apply` writes `_log/link_<timestamp>.tsv` with the
-columns `action` (`LINKED` or `ERROR`), `file`, `linked_to`, `note`.
+`--dedupe-folders MODE --apply` writes `_log/dedupe_<mode>_<timestamp>.tsv`
+with the columns `action`, `file`, `destination`, `note`. The actions are
+`LINKED` (hard link created), `SET_ASIDE` (copy moved to
+`_duplicates/folders/`), `SIDECAR` (its `.json` moved with it) and `ERROR`
+(file left untouched).
 
 ---
 
@@ -418,7 +472,8 @@ columns `action` (`LINKED` or `ERROR`), `file`, `linked_to`, `note`.
 `tests/run_tests.sh` builds fake Takeout archives and shared albums with real
 JPEG photos and MP4 videos. It runs **both** implementations and checks the
 expected results: first backup, re-run, update one year later, `_rejected/`,
-`--move`, `--no-content`, `--link-duplicates`, cancelled prompt. It also
+`--move`, `--no-content`, `--dedupe-folders` (all three modes), cancelled
+prompt. It also
 checks that bash and Python produce identical archives, logs and caches.
 
 ```bash
