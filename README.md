@@ -33,9 +33,9 @@ takeout-…-002/Takeout/Google Photos/Photos from 2018/   ← another part of 20
 takeout-…-003/Takeout/Google Photos/Photos from 2018/   ← …
 ```
 
-You have to merge them, and some files appear in more than one archive.
-Different photos can also have the **same file name** (e.g. `IMG_0001.jpg` from
-two different phones), so merging by name alone can silently overwrite photos.
+You have to merge them back together. Different photos can also have the
+**same file name** (e.g. `IMG_0001.jpg` from two different phones), so merging
+by name alone can silently overwrite photos.
 
 Every photo also comes with a `.json` sidecar holding its metadata (date,
 location, description…), and the photos in an album also appear in the
@@ -50,11 +50,14 @@ are:
 - download each shared album by hand from photos.google.com
   (album → ⋮ → *Download all*); or
 - add the other people's photos to your library before exporting (the cloud
-  "Save" icon in the shared album).
+  "Save" icon in the shared album). This is **not recommended**: the saved
+  copies count against the storage quota of your Google account.
 
 If you download the albums by hand, they also contain **your own** photos,
-which you already have from Takeout. Those copies usually have different file
-names and no `.json` sidecar, and sometimes slightly different metadata.
+which you already have from Takeout. These copies may have the same file name
+as in Takeout or a different one, they have no `.json` sidecar, and their
+metadata can differ. Either way they must not end up in the archive twice, so
+the script compares their content instead of relying on names.
 
 ### 3. File names are not reliable
 
@@ -143,12 +146,10 @@ Photos are precious, so the scripts are deliberately conservative:
 
 ## Requirements
 
-Tested on Ubuntu 24.04.
-
 | Tool | Needed for | Debian/Ubuntu package |
 |---|---|---|
 | bash ≥ 4, GNU coreutils/findutils | bash version | (preinstalled) |
-| Python ≥ 3.8 | Python version | (preinstalled) |
+| Python ≥ 3.8 | Python version only | (preinstalled) |
 | **exiftool** | capture date and dimensions (**required**) | `libimage-exiftool-perl` |
 | **ImageMagick** | photo content comparison | `imagemagick` |
 | **ffmpeg** | video content comparison | `ffmpeg` |
@@ -159,12 +160,35 @@ sudo apt install libimage-exiftool-perl imagemagick ffmpeg libheif-examples
 ```
 
 ImageMagick and ffmpeg are optional. Without them the scripts still work, but
-more files end up in `_to_review/`.
+more files end up in `_to_review/`. Python is only needed for the Python
+version; the bash version does not use it.
 
-The bash script relies on GNU tools (`find -printf`, `stat -c`, `realpath -m`)
-and does not run on macOS out of the box. The Python version should work on
-macOS (`brew install exiftool imagemagick ffmpeg`), but it has not been tested
-there.
+### Operating systems
+
+| System | Bash version | Python version |
+|---|---|---|
+| **Linux** | ✅ tested on Ubuntu 24.04 | ✅ tested on Ubuntu 24.04 |
+| **Windows** | ✅ via WSL (recommended, see below) | ⚠️ should work natively, untested |
+| **macOS** | ❌ needs GNU tools (`find -printf`, `stat -c`, `realpath -m`) | ⚠️ should work, untested |
+
+**Windows (recommended): WSL.** Install the *Windows Subsystem for Linux*
+(`wsl --install` in an administrator PowerShell, then reboot). This gives you
+an Ubuntu terminal where you follow the Linux instructions above and run
+either script. Your Windows drives are under `/mnt/c`, `/mnt/d`…, for example
+`-s /mnt/c/Users/<you>/Downloads/gphotos`.
+
+**Windows without WSL (Python version only, untested).** You need:
+
+- Python ≥ 3.8 from python.org (tick *Add python.exe to PATH* during setup);
+- exiftool, ImageMagick and ffmpeg installed and available in `PATH`. When
+  installing ImageMagick, tick *Install legacy utilities (e.g. convert)*: the
+  script calls `identify`.
+
+Then run `python google_photos_organizer.py -s C:\Users\<you>\Downloads\gphotos ...`
+from a Command Prompt or PowerShell.
+
+**macOS (Python version, untested).** `brew install exiftool imagemagick ffmpeg`,
+then use `python3 google_photos_organizer.py`.
 
 ---
 
@@ -184,7 +208,11 @@ for z in takeout-*.zip; do unzip -q "$z" -d "${z%.zip}"; done
 You get `takeout-…-001/Takeout/Google Photos/…`, `takeout-…-002/…`, and so on.
 The name of the `Google Photos` folder depends on the language of your Google
 account (`Google Foto`, `Google Fotos`…). The common names are recognised
-automatically; for any other name use `--takeout-name`.
+automatically; for any other name use `--takeout-name` (see [Options](#options)
+below).
+
+On Windows, extract the zip files with the file manager into folders with the
+same names.
 
 **Shared albums.** Download each album from photos.google.com
 (⋮ → *Download all*) and extract it into the **same source folder**, in a
@@ -201,7 +229,11 @@ folder named **exactly** like the album:
 Every folder in the source that is not `takeout-*` (and does not start with `_`
 or `.`) is treated as an album downloaded by hand.
 
-### 2. Dry run
+### 2. Dry run (simulation)
+
+First run the script **without** `--copy` or `--move`. This is a simulation:
+the script analyses everything and reports what it *would* do, but it does not
+create, copy, move or delete any file.
 
 ```bash
 ./google_photos_organizer.sh -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos
@@ -209,7 +241,7 @@ or `.`) is treated as an album downloaded by hand.
 python3 google_photos_organizer.py -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos
 ```
 
-Nothing is touched. The script shows a table of the folders it found and how
+The script shows a table of the folders it found and how
 many files came from Takeout and from your manual downloads. It also warns
 about folder names that are almost identical to another one (`Pari 2019` vs
 `Paris 2019`): this usually means a typo or an album renamed on Google, so
@@ -223,6 +255,22 @@ rename the folder before going on. All decisions are written to
 ```
 
 Type `YES` to confirm. At the end you get a summary with per-folder counts.
+
+#### Shortcut: run it from inside the source folder
+
+`-s` defaults to the current folder and `-d` defaults to a
+`Google_Photos_archive` folder inside it. If you put the script in the folder
+that contains the `takeout-*` folders and the albums, you can run it without
+options:
+
+```bash
+cd ~/Downloads/gphotos
+./google_photos_organizer.sh            # dry run
+./google_photos_organizer.sh --copy     # creates ~/Downloads/gphotos/Google_Photos_archive/
+```
+
+The archive folder is recognised and never treated as an album. For updates it
+is still better to keep the archive in a permanent location and use `-d`.
 
 ### 4. Review the doubtful cases
 
@@ -312,3 +360,7 @@ tests/run_tests.sh
 ## License
 
 [MIT](LICENSE)
+
+---
+
+*Developed with the help of [Claude](https://claude.ai) (Anthropic).*
