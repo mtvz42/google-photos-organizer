@@ -9,6 +9,8 @@
 #    - duplicates are detected by bytes and by content (metadata/name changed);
 #    - an update adds only new files and skips files in _rejected/;
 #    - re-running is idempotent;
+#    - --link-duplicates turns identical copies into hard links without
+#      changing the content of the archive;
 #    - bash and Python produce the same archive, the same log and the same cache.
 #
 #  Requirements: exiftool, ImageMagick (convert/identify), ffmpeg, python3,
@@ -99,6 +101,14 @@ run() {  # impl source archive [options...]   (answers YES to the prompt)
     script -qec "$cmd" /dev/null <<< "YES" > "$WORK/out_$impl.txt" 2>&1 || true
     sed -i 's/\x1b\[[0-9;]*m//g; s/\r//g' "$WORK/out_$impl.txt"
 }
+run_link() {  # impl archive [options...]
+    local impl="$1" arch="$2"; shift 2
+    local cmd
+    if [[ "$impl" == sh ]]; then cmd="bash $(printf '%q ' "$SH" -d "$arch" --link-duplicates "$@")"
+    else cmd="python3 $(printf '%q ' "$PY" -d "$arch" --link-duplicates "$@")"; fi
+    script -qec "$cmd" /dev/null <<< "YES" > "$WORK/out_$impl.txt" 2>&1 || true
+    sed -i 's/\x1b\[[0-9;]*m//g; s/\r//g' "$WORK/out_$impl.txt"
+}
 summary() { grep -E "^  (New, added|Already there \(identical|Already there \(same|Rejected by|To review|Errors)" "$WORK/out_$1.txt" | awk -F: '{gsub(/ /,"",$2); split($2,a,"("); printf "%s ", a[1]} END{print ""}'; }
 tree_of() { (cd "$1" && find . -type f -not -path './_log/*' -not -path './_index/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
 last_log() { ls -1t "$1"/_log/*.tsv | head -n1; }
@@ -133,6 +143,22 @@ for impl in sh py; do
 
     run "$impl" "$W/b1" "$A" --copy
     expect "$impl" "0 15 2 0 0 0" "re-run is idempotent"
+
+    # --link-duplicates: the same photo is in "Paris 2019" and in "Photos from 2019"
+    before_tree="$(tree_of "$A")"
+    run_link "$impl" "$A"
+    check "$impl: link dry run finds 1 copy" grep -q "Copies to replace with hard links: *1$" "$WORK/out_$impl.txt"
+    check "$impl: link dry run touches nothing" test "$(stat -c %h "$A/Photos from 2019/IMG_0001.jpg")" -eq 1
+    run_link "$impl" "$A" --apply
+    check "$impl: copies are now the same file" test "$(stat -c %i "$A/Photos from 2019/IMG_0001.jpg")" -eq "$(stat -c %i "$A/Paris 2019/IMG_0001.jpg")"
+    check "$impl: archive content unchanged after linking" test "$before_tree" == "$(tree_of "$A")"
+    check "$impl: link log written" bash -c "ls '$A'/_log/link_*.tsv >/dev/null"
+    run_link "$impl" "$A"
+    check "$impl: link is idempotent" grep -q "Nothing to do" "$WORK/out_$impl.txt"
+    run_link "$impl" "$A" --apply --copy
+    check "$impl: --link-duplicates refuses --copy" grep -q "cannot be combined" "$WORK/out_$impl.txt"
+    run "$impl" "$W/b1" "$A" --copy
+    expect "$impl" "0 15 2 0 0 0" "normal run after linking"
 
     # the user rejected a photo after a previous review
     mkdir -p "$A/_rejected"; cp "$W/b2/Paris 2019/blurry.jpg" "$A/_rejected/blurry.jpg"

@@ -57,6 +57,8 @@ NO_CONTENT=0
 SKIP_TRASH=0
 TAKEOUT_NAME=""
 ONLY=()
+LINK=0
+APPLY=0
 
 # Name of the photos folder inside Takeout, depending on the account language
 KNOWN_PHOTOS_DIRS=("Google Photos" "Google Foto" "Google Fotos" "Google Fotó" "Google Zdjęcia")
@@ -79,6 +81,12 @@ Options:
   --no-content        Do not compare photo/video content (faster, more doubtful cases)
   --takeout-name NAME Name of the photos folder inside Takeout/, if not
                       auto-detected (e.g. "Google Photos")
+  --link-duplicates   Separate operation on an existing archive (-d): replace
+                      identical copies of the same file in different folders
+                      (e.g. an album and "Photos from <year>") with hard links,
+                      so each photo uses disk space only once. Dry run unless
+                      --apply is given.
+  --apply             Execute --link-duplicates for real
   -h, --help          Show this help
 
 Examples:
@@ -87,6 +95,9 @@ Examples:
   google_photos_organizer.sh -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos --copy
   # one year later, new downloads in another folder
   google_photos_organizer.sh -s ~/Downloads/backup_2027 -d ~/Pictures/GooglePhotos --copy
+  # save disk space: hard-link identical copies inside the archive
+  google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates
+  google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates --apply
 
 Albums downloaded by hand = every folder in -s except takeout-*, the archive
 and folders whose name starts with "_" or ".".
@@ -104,6 +115,8 @@ while [[ $# -gt 0 ]]; do
         --skip-trash) SKIP_TRASH=1; shift ;;
         --no-content) NO_CONTENT=1; shift ;;
         --takeout-name) TAKEOUT_NAME="${2:?missing value for --takeout-name}"; shift 2 ;;
+        --link-duplicates) LINK=1; shift ;;
+        --apply) APPLY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
     esac
@@ -116,6 +129,9 @@ warn() { echo "${YLW}WARNING:${RST} $*" >&2; }
 info() { echo "${GRN}>>${RST} $*"; }
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 bytes"; }
 csort() { LC_ALL=C sort -z; }   # byte order: same order as the Python version
+
+(( APPLY && ! LINK )) && die "--apply is only used together with --link-duplicates"
+if (( LINK )) && [[ "$MODE" != "dry" ]]; then die "--link-duplicates cannot be combined with --copy or --move"; fi
 
 # -----------------------------------------------------------------------------
 # Preliminary checks
@@ -137,6 +153,150 @@ fi
 SRC_ROOT="$(realpath "$SRC_ROOT")"
 [[ -n "$DEST" ]] || DEST="$SRC_ROOT/Google_Photos_archive"
 DEST="$(realpath -m "$DEST")"
+# =============================================================================
+#  --link-duplicates: replace identical copies inside the archive with hard links
+#
+#  The same photo is often stored in several folders of the archive (e.g. in an
+#  album and in "Photos from <year>", exactly as Google Takeout does). This turns
+#  byte-identical copies into hard links: every folder still shows the file, but
+#  it uses disk space only once. .json files and the special "_" folders are
+#  left alone. Every pair is compared byte by byte before linking, and the
+#  replacement is atomic (link to a temporary name, then rename over the copy).
+# =============================================================================
+link_duplicates() {
+    local f line meta sz mt ino dev h k master m_ino cnt tmp i done_=0 err=0 hashed=0 groups=0 saved=0
+    local -a FILES=() GKEYS=() PLAN_M=() PLAN_D=() list=()
+    local -A F_SIZE=() F_STAMP=() F_INODE=() BYSIZE=() GROUP=() seen=()
+    [[ -d "$DEST" ]] || die "archive not found: $DEST (use -d)"
+
+    info "Archive: $DEST"
+    if (( APPLY )); then info "Mode: ${BLD}LINK DUPLICATES${RST}"
+    else info "Mode: ${BLD}DRY RUN${RST} of --link-duplicates (no file will be touched)"; fi
+
+    if (( APPLY )); then
+        LOCK_DIR="$(dirname "$DEST")/.$(basename "$DEST").lock"
+        mkdir "$LOCK_DIR" 2>/dev/null || die "another run seems to be in progress (remove $LOCK_DIR if that is not the case)"
+        trap 'rm -f -- "${CUR_TMP:-}"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+    fi
+
+    # hash cache written by the normal runs (format: size|mtime  sha256  key  path)
+    local cache="$DEST/_index/cache.tsv" cst chh ckk cpp
+    declare -gA L_STAMP=() L_HASH=() L_KEY=()
+    if [[ -f "$cache" ]]; then
+        while IFS=$'\t' read -r cst chh ckk cpp; do
+            [[ -n "$cpp" ]] || continue
+            L_STAMP["$cpp"]="$cst"; L_HASH["$cpp"]="$chh"; L_KEY["$cpp"]="$ckk"
+        done < "$cache"
+    fi
+
+    # 1) all files of the archive, in byte order (special "_" folders and .json excluded)
+    while IFS= read -r -d '' line; do
+        f="${line%%$'\t'*}"; meta="${line#*$'\t'}"
+        IFS='|' read -r sz mt ino dev <<< "$meta"
+        (( sz > 0 )) || continue
+        FILES+=("$f"); F_SIZE["$f"]=$sz; F_STAMP["$f"]="$sz|${mt%.*}"; F_INODE["$f"]="$dev:$ino"
+        BYSIZE["$dev|$sz"]=$(( ${BYSIZE["$dev|$sz"]:-0} + 1 ))
+    done < <(find "$DEST" -mindepth 1 -path "$DEST/_*" -prune -o -type f ! -iname '*.json' \
+                  ! -name '*.partial.*' -printf '%p\t%s|%T@|%i|%D\0' | csort)
+    info "Files in the archive (excluding .json and special folders): ${#FILES[@]}"
+
+    # 2) hash only files that share their size with another file (cache when possible)
+    for f in "${FILES[@]}"; do
+        k="${F_INODE[$f]%%:*}|${F_SIZE[$f]}"
+        (( ${BYSIZE[$k]} > 1 )) || continue
+        if [[ "${L_STAMP[$f]:-}" == "${F_STAMP[$f]}" && -n "${L_HASH[$f]:-}" ]]; then h="${L_HASH[$f]}"
+        else h="$(sha256sum < "$f" | cut -c1-64)"; hashed=$((hashed+1)); fi
+        k="$k|$h"
+        [[ -n "${GROUP[$k]+x}" ]] || GKEYS+=("$k")
+        GROUP["$k"]+="$f"$'\n'
+    done
+
+    # 3) plan: the first file of each group (byte order) is kept, the others are linked to it
+    for k in "${GKEYS[@]}"; do
+        mapfile -t list <<< "${GROUP[$k]%$'\n'}"
+        (( ${#list[@]} > 1 )) || continue
+        master="${list[0]}"; m_ino="${F_INODE[$master]}"
+        seen=(); seen["$m_ino"]=1; cnt=0
+        for f in "${list[@]:1}"; do
+            [[ "${F_INODE[$f]}" == "$m_ino" ]] && continue       # already linked
+            PLAN_M+=("$master"); PLAN_D+=("$f"); cnt=$((cnt+1))
+            if [[ -z "${seen[${F_INODE[$f]}]+x}" ]]; then
+                seen["${F_INODE[$f]}"]=1; saved=$((saved + ${F_SIZE[$f]}))
+            fi
+        done
+        (( cnt )) && groups=$((groups+1))
+    done
+
+    echo
+    info "Files present in more than one folder: $groups"
+    info "Copies to replace with hard links:     ${#PLAN_D[@]}"
+    info "Disk space recovered:                  $(human "$saved")"
+    if (( ${#PLAN_D[@]} == 0 )); then info "Nothing to do."; return 0; fi
+
+    if (( ! APPLY )); then
+        echo; echo "  Examples:"
+        for i in "${!PLAN_D[@]}"; do
+            (( i < 10 )) || break
+            printf '    %s\n      = %s\n' "${PLAN_D[$i]#"$DEST"/}" "${PLAN_M[$i]#"$DEST"/}"
+        done
+        echo
+        info "Dry run completed. Run again with --link-duplicates --apply to link them."
+        return 0
+    fi
+
+    echo
+    echo "${BLD}Replace ${#PLAN_D[@]} identical copies with hard links?${RST} Type YES (upper case) to continue:"
+    read -r answer </dev/tty
+    [[ "$answer" == "YES" ]] || die "cancelled, no file was touched"
+
+    mkdir -p "$DEST/_log"
+    local llog="$DEST/_log/link_$(date +%Y%m%d_%H%M%S).tsv"
+    printf 'action\tfile\tlinked_to\tnote\n' > "$llog"
+
+    for i in "${!PLAN_D[@]}"; do
+        master="${PLAN_M[$i]}"; f="${PLAN_D[$i]}"
+        if ! cmp -s -- "$master" "$f"; then
+            err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "content differs, skipped" >> "$llog"; continue
+        fi
+        tmp="$(dirname "$f")/.link.$$.tmp"; CUR_TMP="$tmp"
+        if ! ln -- "$master" "$tmp" 2>/dev/null; then
+            err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "hard link failed" >> "$llog"
+            (( done_ == 0 )) && die "cannot create hard links in $DEST (filesystem without hard-link support?). Nothing was changed."
+            continue
+        fi
+        if mv -f -- "$tmp" "$f" && [[ "$(stat -c %i -- "$f")" == "$(stat -c %i -- "$master")" ]]; then
+            done_=$((done_+1)); printf 'LINKED\t%s\t%s\t\n' "$f" "$master" >> "$llog"
+            [[ -n "${L_HASH[$f]:-}" ]] && L_STAMP["$f"]="$(stat -c '%s|%Y' -- "$master")"
+        else
+            rm -f -- "$tmp"; err=$((err+1)); printf 'ERROR\t%s\t%s\t%s\n' "$f" "$master" "rename failed" >> "$llog"
+        fi
+        CUR_TMP=""
+        (( (i+1) % 500 == 0 )) && printf '   %d / %d\n' "$((i+1))" "${#PLAN_D[@]}"
+    done
+
+    # keep the cache in step (only entries it already had)
+    if [[ -f "$cache" ]]; then
+        local ctmp="$cache.new.$$"
+        { for cpp in "${!L_HASH[@]}"; do
+              [[ -e "$cpp" ]] || continue
+              printf '%s\t%s\t%s\t%s\n' "${L_STAMP[$cpp]}" "${L_HASH[$cpp]}" "${L_KEY[$cpp]:--}" "$cpp"
+          done; } > "$ctmp"
+        mv -f -- "$ctmp" "$cache"
+    fi
+
+    echo
+    echo "${BLD}================ SUMMARY ================${RST}"
+    printf '  Copies replaced with hard links:   %d\n' "$done_"
+    printf '  Errors:                            %d\n' "$err"
+    echo   "  Disk space recovered:              about $(human "$saved")"
+    echo   "  Log: $llog"
+    echo
+    if (( err )); then warn "some copies were not linked (see ERROR in the log); they are untouched."; return 1; fi
+    info "Done. Run --link-duplicates again after each update of the archive."
+}
+
+if (( LINK )); then link_duplicates; exit $?; fi
+
 [[ "$DEST" != "$SRC_ROOT" ]] || die "source and archive cannot be the same folder"
 case "$SRC_ROOT/" in "$DEST/"*) die "the source is inside the archive" ;; esac
 

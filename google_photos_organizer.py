@@ -671,6 +671,171 @@ class Organizer:
             self.T[k] += c[k]
         self.save_cache()
 
+    # -------------------------------------------------------- link duplicates
+    def run_link(self):
+        """--link-duplicates: replace byte-identical copies inside the archive
+        with hard links (same behaviour as the bash version)."""
+        a = self.a
+        if not os.path.isdir(a.source):
+            raise Fatal(f"source folder does not exist: {a.source}")
+        src = os.path.realpath(a.source)
+        self.dest = os.path.realpath(a.dest or os.path.join(src, "Google_Photos_archive"))
+        dest = self.dest
+        if not os.path.isdir(dest):
+            raise Fatal(f"archive not found: {dest} (use -d)")
+        info(f"Archive: {dest}")
+        info(f"Mode: {BLD}LINK DUPLICATES{RST}" if a.apply else
+             f"Mode: {BLD}DRY RUN{RST} of --link-duplicates (no file will be touched)")
+        if a.apply:
+            self.mode = "link"
+            self.lock_dir = os.path.join(os.path.dirname(dest), "." + os.path.basename(dest) + ".lock")
+            try:
+                os.mkdir(self.lock_dir)
+            except FileExistsError:
+                path, self.lock_dir = self.lock_dir, None
+                raise Fatal(f"another run seems to be in progress (remove {path} if that is not the case)")
+        self.load_cache()
+
+        # 1) all files of the archive, in byte order (special "_" folders and .json excluded)
+        files, info_of, bysize = [], {}, {}
+        for dirpath, dirnames, filenames in os.walk(dest):
+            if dirpath == dest:
+                dirnames[:] = [d for d in dirnames if not d.startswith("_")]
+            for fn in filenames:
+                p = os.path.join(dirpath, fn)
+                if fn.lower().endswith(".json") or ".partial." in fn or os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                st = os.stat(p)
+                if st.st_size == 0:
+                    continue
+                files.append(p)
+                info_of[p] = (st.st_size, f"{st.st_size}|{int(st.st_mtime)}", (st.st_dev, st.st_ino))
+                k = (st.st_dev, st.st_size)
+                bysize[k] = bysize.get(k, 0) + 1
+        files.sort(key=bkey)
+        info(f"Files in the archive (excluding .json and special folders): {len(files)}")
+
+        # 2) hash only files that share their size with another file (cache when possible)
+        groups, gkeys = {}, []
+        for f in files:
+            size, stamp, (dev, ino) = info_of[f]
+            if bysize[(dev, size)] < 2:
+                continue
+            if self.C_STAMP.get(f) == stamp and self.C_HASH.get(f):
+                h = self.C_HASH[f]
+            else:
+                h = hash_of(f)
+            k = (dev, size, h)
+            if k not in groups:
+                groups[k] = []
+                gkeys.append(k)
+            groups[k].append(f)
+
+        # 3) plan: the first file of each group is kept, the others are linked to it
+        plan, ngroups, saved = [], 0, 0
+        for k in gkeys:
+            lst = groups[k]
+            if len(lst) < 2:
+                continue
+            master = lst[0]
+            m_ino = info_of[master][2]
+            seen, cnt = {m_ino}, 0
+            for f in lst[1:]:
+                ino = info_of[f][2]
+                if ino == m_ino:
+                    continue
+                plan.append((master, f))
+                cnt += 1
+                if ino not in seen:
+                    seen.add(ino)
+                    saved += info_of[f][0]
+            if cnt:
+                ngroups += 1
+
+        print()
+        info(f"Files present in more than one folder: {ngroups}")
+        info(f"Copies to replace with hard links:     {len(plan)}")
+        info(f"Disk space recovered:                  {human(saved)}")
+        if not plan:
+            info("Nothing to do.")
+            return 0
+        if not a.apply:
+            print()
+            print("  Examples:")
+            for master, f in plan[:10]:
+                print(f"    {os.path.relpath(f, dest)}\n      = {os.path.relpath(master, dest)}")
+            print()
+            info("Dry run completed. Run again with --link-duplicates --apply to link them.")
+            return 0
+
+        print()
+        print(f"{BLD}Replace {len(plan)} identical copies with hard links?{RST} Type YES (upper case) to continue:",
+              flush=True)
+        try:
+            with open("/dev/tty") as tty:
+                answer = tty.readline().strip()
+        except OSError:
+            answer = sys.stdin.readline().strip()
+        if answer != "YES":
+            raise Fatal("cancelled, no file was touched")
+
+        os.makedirs(os.path.join(dest, "_log"), exist_ok=True)
+        llog = os.path.join(dest, "_log", f"link_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tsv")
+        done = err = 0
+        with open(llog, "w", encoding="utf-8", errors="surrogateescape") as lf:
+            lf.write("action\tfile\tlinked_to\tnote\n")
+            for i, (master, f) in enumerate(plan, 1):
+                if not filecmp.cmp(master, f, shallow=False):
+                    err += 1
+                    lf.write(f"ERROR\t{f}\t{master}\tcontent differs, skipped\n")
+                    continue
+                tmp = os.path.join(os.path.dirname(f), f".link.{os.getpid()}.tmp")
+                self.cur_tmp = tmp
+                try:
+                    os.link(master, tmp)
+                except OSError:
+                    err += 1
+                    lf.write(f"ERROR\t{f}\t{master}\thard link failed\n")
+                    if done == 0:
+                        raise Fatal(f"cannot create hard links in {dest} "
+                                    "(filesystem without hard-link support?). Nothing was changed.")
+                    continue
+                try:
+                    os.replace(tmp, f)
+                    ok = os.stat(f).st_ino == os.stat(master).st_ino
+                except OSError:
+                    ok = False
+                if ok:
+                    done += 1
+                    lf.write(f"LINKED\t{f}\t{master}\t\n")
+                    if self.C_HASH.get(f):
+                        self.C_STAMP[f] = self.stamp(master)
+                else:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    err += 1
+                    lf.write(f"ERROR\t{f}\t{master}\trename failed\n")
+                self.cur_tmp = None
+                if i % 500 == 0:
+                    print(f"   {i} / {len(plan)}", flush=True)
+
+        if os.path.isfile(self.cache_file):     # keep the cache in step (only entries it already had)
+            self.mode = "link"
+            self.save_cache()
+
+        print()
+        print(f"{BLD}================ SUMMARY ================{RST}")
+        print(f"  Copies replaced with hard links:   {done}")
+        print(f"  Errors:                            {err}")
+        print(f"  Disk space recovered:              about {human(saved)}")
+        print(f"  Log: {llog}")
+        print()
+        if err:
+            warn("some copies were not linked (see ERROR in the log); they are untouched.")
+            return 1
+        info("Done. Run --link-duplicates again after each update of the archive.")
+        return 0
+
     # ------------------------------------------------------------------ main
     def run(self):
         self.setup()
@@ -749,7 +914,9 @@ def parse_args(argv=None):
         epilog="Examples:\n"
                "  %(prog)s -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos            # dry run\n"
                "  %(prog)s -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos --copy\n"
-               "  %(prog)s -s ~/Downloads/backup_2027 -d ~/Pictures/GooglePhotos --copy # update",
+               "  %(prog)s -s ~/Downloads/backup_2027 -d ~/Pictures/GooglePhotos --copy # update\n"
+               "  %(prog)s -d ~/Pictures/GooglePhotos --link-duplicates           # save space (dry run)\n"
+               "  %(prog)s -d ~/Pictures/GooglePhotos --link-duplicates --apply",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-s", dest="source", default=".", metavar="DIR",
                    help="folder containing the takeout-* archives and/or the albums downloaded by hand (default: .)")
@@ -767,8 +934,17 @@ def parse_args(argv=None):
                    help="do not compare photo/video content (faster, more doubtful cases)")
     p.add_argument("--takeout-name", default="", metavar="NAME",
                    help='name of the photos folder inside Takeout/, if not auto-detected (e.g. "Google Photos")')
+    p.add_argument("--link-duplicates", action="store_true",
+                   help="separate operation on an existing archive (-d): replace identical copies of the same "
+                        "file in different folders (e.g. an album and \"Photos from <year>\") with hard links, "
+                        "so each photo uses disk space only once. Dry run unless --apply is given")
+    p.add_argument("--apply", action="store_true", help="execute --link-duplicates for real")
     a = p.parse_args(argv)
     a.mode = a.mode or "dry"
+    if a.apply and not a.link_duplicates:
+        p.error("--apply is only used together with --link-duplicates")
+    if a.link_duplicates and a.mode != "dry":
+        p.error("--link-duplicates cannot be combined with --copy or --move")
     return a
 
 
@@ -776,9 +952,10 @@ def main(argv=None):
     if sys.version_info < (3, 8):
         print("Python >= 3.8 is required", file=sys.stderr)
         return 1
-    org = Organizer(parse_args(argv))
+    args = parse_args(argv)
+    org = Organizer(args)
     try:
-        return org.run()
+        return org.run_link() if args.link_duplicates else org.run()
     except Fatal as e:
         print(f"{RED}ERROR:{RST} {e}", file=sys.stderr)
         return 1

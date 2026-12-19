@@ -120,9 +120,25 @@ Duplicates are looked for **inside the same destination folder**:
 For `.json` sidecars, the `imageViews` counter is ignored, because it changes
 between two exports of the same photo.
 
-A photo can be both in `Photos from 2019/` and in `Paris 2019/`. That is
-intentional and matches the way Takeout lays out folders: an album stays
-complete.
+### The same photo in several folders
+
+The same photo is often found in more than one folder of the archive, for
+example in `Paris 2019/` and in `Photos from 2019/`. This is intentional:
+
+- **Takeout does the same.** Google exports every photo into the folder of its
+  year *and* into the folder of every album it belongs to. A photo that is in
+  three albums appears four times in the export. The script keeps that layout.
+- **Shared albums add copies too.** Your own photos in an album you downloaded
+  by hand are also in the year folder that comes from Takeout.
+- **Duplicates are only looked for inside the same folder.** If a photo were
+  removed from `Paris 2019/` because it is already in `Photos from 2019/`, the
+  album would no longer be complete. Deciding which copy to drop would also
+  mean deleting something, and the script never does that on its own.
+
+The downside is disk space: a photo that is in an album is stored two or more
+times. If that matters to you, run `--link-duplicates` (see
+[step 6](#6-optional-save-disk-space-with-hard-links)). It keeps every folder
+complete and makes every photo use disk space only once.
 
 ### Special folders in the archive
 
@@ -304,6 +320,46 @@ Only files the archive does not have yet are added. Photos you deleted from
 Google in the meantime stay in your archive. The hash cache makes this fast
 even for large archives, because only new or modified files are read.
 
+### 6. Optional: save disk space with hard links
+
+As explained in [The same photo in several folders](#the-same-photo-in-several-folders),
+a photo that belongs to an album is stored more than once. `--link-duplicates`
+is a separate operation on an existing archive. It replaces the identical
+copies with **hard links**: the file keeps appearing in every folder, but its
+data is stored on disk only once.
+
+```bash
+# dry run: shows how many copies would be linked and how much space is recovered
+./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates
+# do it (asks you to type YES)
+./google_photos_organizer.sh -d ~/Pictures/GooglePhotos --link-duplicates --apply
+```
+
+How it works:
+
+- Only files that are **identical byte by byte** are linked. Each pair is
+  compared again just before linking.
+- The first copy (in alphabetical order of the path) is kept. The others are
+  replaced by a link to it in a single atomic step: the link is created under
+  a temporary name and then renamed over the copy, so no file is missing even
+  for a moment.
+- `.json` files and the special `_` folders are left alone.
+- If the disk does not support hard links (e.g. FAT32/exFAT, common on
+  external drives), the script stops at the first attempt and changes nothing.
+- The links are listed in `_log/link_<timestamp>.tsv`.
+- Run it again after each update: the new files are added as normal copies.
+
+Good to know about hard links:
+
+- **Deleting** a photo from one folder does not delete it from the others. The
+  disk space is freed only when the last copy is deleted.
+- **Editing** a file in place (e.g. rotating it with a program that overwrites
+  the original) changes it in every folder, because it is the same file.
+- **Copying the archive** to another disk: use a tool that preserves hard
+  links, such as `rsync -aH` or `cp -a`. Otherwise every link becomes a full
+  copy again on the destination disk. The same applies to many backup and
+  cloud-sync programs.
+
 ### Options
 
 | Option | Meaning |
@@ -316,6 +372,8 @@ even for large archives, because only new or modified files are read.
 | `--skip-trash` | Ignore the Takeout trash folder (`Trash`, `Cestino`, `Papelera`…) |
 | `--no-content` | Do not compare photo/video content (faster, more files in `_to_review/`) |
 | `--takeout-name NAME` | Name of the photos folder inside `Takeout/` if it is not detected |
+| `--link-duplicates` | Separate operation on the archive (`-d`): replace identical copies in different folders with hard links ([step 6](#6-optional-save-disk-space-with-hard-links)). Dry run unless `--apply` is given |
+| `--apply` | Execute `--link-duplicates` for real |
 | `-h`, `--help` | Help |
 
 ### Log format
@@ -332,6 +390,9 @@ Each run writes a TSV file with the columns `action`, `source`, `destination`,
 | `DUPLICATE_rejected` | Identical to a file in `_rejected/` |
 | `TO_REVIEW` / `TO_REVIEW_ALREADY_THERE` | Doubtful case, copied to `_to_review/` |
 | `ERROR` | Something went wrong; the source file is left where it was |
+
+`--link-duplicates --apply` writes `_log/link_<timestamp>.tsv` with the
+columns `action` (`LINKED` or `ERROR`), `file`, `linked_to`, `note`.
 
 ---
 
@@ -357,8 +418,8 @@ Each run writes a TSV file with the columns `action`, `source`, `destination`,
 `tests/run_tests.sh` builds fake Takeout archives and shared albums with real
 JPEG photos and MP4 videos. It runs **both** implementations and checks the
 expected results: first backup, re-run, update one year later, `_rejected/`,
-`--move`, `--no-content`, cancelled prompt. It also checks that bash and
-Python produce identical archives, logs and caches.
+`--move`, `--no-content`, `--link-duplicates`, cancelled prompt. It also
+checks that bash and Python produce identical archives, logs and caches.
 
 ```bash
 sudo apt install libimage-exiftool-perl imagemagick ffmpeg
