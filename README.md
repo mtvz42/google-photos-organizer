@@ -21,6 +21,16 @@ can switch between them on the same archive.
 
 Backing up Google Photos to a local disk looks simple, but it is not.
 
+> **What is Google Takeout?**
+> [Google Takeout](https://takeout.google.com) is Google's official service
+> for downloading a copy of the data stored in your Google account (Photos,
+> Drive, Gmail, …). You choose which products to export, and Google prepares
+> the export in the background, which can take hours or days for a large photo
+> library. When it is ready you get a download link. The export is split into
+> several compressed archives (`.zip` or `.tgz`) of a maximum size you choose.
+> For Google Photos, each archive contains photos and videos in their uploaded
+> quality, plus a `.json` file of metadata for each item.
+
 ### 1. Takeout splits everything into many archives
 
 A Google Takeout export of Google Photos comes as many zip files
