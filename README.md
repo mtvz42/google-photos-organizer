@@ -1,4 +1,4 @@
-# Google Photos Takeout Organizer
+# Google Photos Organizer
 
 Turn a messy **Google Takeout** export of Google Photos, plus the **shared albums**
 you downloaded by hand, into one clean local archive: one folder per album, no
@@ -179,7 +179,7 @@ either script. Your Windows drives are under `/mnt/c`, `/mnt/d`…, for example
 
 **Windows without WSL (Python version only, untested).** You need:
 
-- Python ≥ 3.8 from python.org (tick *Add python.exe to PATH* during setup);
+- Python ≥ 3.8;
 - exiftool, ImageMagick and ffmpeg installed and available in `PATH`. When
   installing ImageMagick, tick *Install legacy utilities (e.g. convert)*: the
   script calls `identify`.
