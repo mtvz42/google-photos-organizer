@@ -485,6 +485,34 @@ tests/run_tests.sh
 
 ---
 
+## Contributing
+
+Contributions are welcome! If you find a bug, have an idea or want to improve
+the code or the documentation, open an
+[issue](https://github.com/mtvz42/google-photos-organizer/issues) or a
+[pull request](https://github.com/mtvz42/google-photos-organizer/pulls).
+
+Reports about other languages, operating systems or Takeout layouts are
+especially useful. If you change the scripts, please keep the bash and Python
+versions in sync and run `tests/run_tests.sh` before submitting.
+
+---
+
+## Disclaimer
+
+This guide and the scripts are valid as of **December 2026**. They are based on
+how Google Photos and Google Takeout work at that date: the folder layout of
+the export, the `.json` sidecars, folder names, and what shared albums
+include. Google may change any of this without notice. If it does, the scripts
+may no longer work as described. Always start with a dry run and check the
+result before deleting your downloads.
+
+The scripts are provided "as is", without warranty of any kind (see the
+[license](LICENSE)). Keep your original downloads until you have verified your
+archive.
+
+---
+
 ## License
 
 [MIT](LICENSE)
