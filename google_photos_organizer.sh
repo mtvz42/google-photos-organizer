@@ -181,6 +181,19 @@ DEST="$(realpath -m "$DEST")"
 #  folders are never touched directly (sidecars move with their photo).
 #  Nothing is deleted: copies set aside go to _duplicates/folders/.
 # =============================================================================
+# progress line for long silent phases: updated in place on a terminal, every 500 otherwise
+step_progress() {  # current total
+    local cur="$1" tot="$2"
+    (( tot > 0 )) || return 0
+    if [[ -t 1 ]]; then
+        if (( cur % 25 == 0 || cur == tot )); then printf '\r   [IN PROGRESS] %d / %d files (%d%%)' "$cur" "$tot" "$(( cur * 100 / tot ))"; fi
+        if (( cur == tot )); then echo; fi
+    elif (( cur % 500 == 0 )); then
+        printf '   [IN PROGRESS] %d / %d files (%d%%)\n' "$cur" "$tot" "$(( cur * 100 / tot ))"
+    fi
+    return 0
+}
+
 is_year_folder() {
     local r=1
     shopt -s nocasematch
@@ -283,13 +296,8 @@ dedupe_folders() {
         [[ -n "${GROUP[$k]+x}" ]] || GKEYS+=("$k")
         GROUP["$k"]+="$f"$'\n'
         nh=$((nh+1))
-        if [[ -t 1 ]]; then
-            (( nh % 25 == 0 || nh == ncand )) && printf '\r   [IN PROGRESS] %d / %d files (%d%%)' "$nh" "$ncand" "$(( nh * 100 / ncand ))"
-        else
-            (( nh % 500 == 0 )) && printf '   [IN PROGRESS] %d / %d files (%d%%)\n' "$nh" "$ncand" "$(( nh * 100 / ncand ))"
-        fi
+        step_progress "$nh" "$ncand"
     done
-    [[ -t 1 ]] && (( ncand )) && echo
     info "[DONE] content comparison completed."
 
     # 3) plan
@@ -856,10 +864,25 @@ process_folder() {
 
     # 1) what is already in the archive (cached)
     if [[ -d "$tgt" ]]; then
+        local -a dstamps=(); local nneed=0 nh=0 i
         while IFS= read -r -d '' line <&3; do
             f="${line#*$'\t'}"; st="${line%%$'\t'*}"
-            index_archive_file "$f" "${st%.*}"; dfiles+=("$f")
+            dfiles+=("$f"); dstamps+=("${st%.*}")
+            [[ "${C_STAMP[$f]:-}" == "${st%.*}" && -n "${C_HASH[$f]:-}" ]] || nneed=$((nneed+1))
         done 3< <(find "$tgt" "${depth[@]}" -type f -not -name '*.partial.*' -printf '%s|%T@\t%p\0')
+        if (( nneed )); then
+            echo "   [CALCULATING] checksums of $nneed files already in the archive that are not in the cache yet."
+            echo "   This can take a while (only the first time): the script is working, please wait."
+        fi
+        for i in "${!dfiles[@]}"; do
+            f="${dfiles[$i]}"
+            if [[ "${C_STAMP[$f]:-}" != "${dstamps[$i]}" || -z "${C_HASH[$f]:-}" ]]; then
+                index_archive_file "$f" "${dstamps[$i]}"; nh=$((nh+1)); step_progress "$nh" "$nneed"
+            fi
+        done
+        if (( ${#NEED_META[@]} )); then
+            echo "   [CALCULATING] reading capture date and size of ${#NEED_META[@]} archive files (exiftool)..."
+        fi
         flush_meta
         for f in "${dfiles[@]}"; do
             HASH["${C_HASH[$f]}"]="$f"
@@ -870,6 +893,7 @@ process_folder() {
 
     # 2) metadata of the source files
     if [[ -n "$n" ]]; then
+        echo "   [CALCULATING] reading capture date and size of the downloaded files (exiftool)..."
         for b in "${tk_dirs[@]}"; do load_meta "$b"; done
         (( has_manual )) && load_meta "$SRC_ROOT/$n"
     fi

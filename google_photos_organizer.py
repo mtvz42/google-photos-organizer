@@ -98,6 +98,19 @@ def subdirs(path):
         return []
 
 
+def step_progress(cur, tot):
+    """Progress line for long silent phases: updated in place on a terminal, every 500 otherwise."""
+    if tot <= 0:
+        return
+    if TTY:
+        if cur % 25 == 0 or cur == tot:
+            print(f"\r   [IN PROGRESS] {cur} / {tot} files ({cur * 100 // tot}%)", end="", flush=True)
+        if cur == tot:
+            print()
+    elif cur % 500 == 0:
+        print(f"   [IN PROGRESS] {cur} / {tot} files ({cur * 100 // tot}%)", flush=True)
+
+
 def lev(a, b):
     a, b = a.lower(), b.lower()
     prev = list(range(len(b) + 1))
@@ -634,8 +647,19 @@ class Organizer:
         # 1) what is already in the archive (cached)
         if os.path.isdir(tgt):
             dfiles = [f for f in walk_files(tgt, maxdepth=depth) if ".partial." not in os.path.basename(f)]
-            for f in dfiles:
+            stamps = [self.stamp(f) for f in dfiles]
+            need = [f for f, st in zip(dfiles, stamps) if self.C_STAMP.get(f) != st or not self.C_HASH.get(f)]
+            if need:
+                print(f"   [CALCULATING] checksums of {len(need)} files already in the archive "
+                      "that are not in the cache yet.")
+                print("   This can take a while (only the first time): the script is working, please wait.",
+                      flush=True)
+            for nh, f in enumerate(need, 1):
                 self.index_archive_file(f)
+                step_progress(nh, len(need))
+            if self.need_meta:
+                print(f"   [CALCULATING] reading capture date and size of {len(self.need_meta)} archive files "
+                      "(exiftool)...", flush=True)
             self.flush_meta()
             for f in dfiles:
                 self.HASH[self.C_HASH[f]] = f
@@ -645,6 +669,7 @@ class Organizer:
 
         # 2) metadata of the source files
         if n:
+            print("   [CALCULATING] reading capture date and size of the downloaded files (exiftool)...", flush=True)
             for b in tk_dirs:
                 self.META.update(exif_scan(["-r", "--", b]))
             if has_manual:
@@ -809,13 +834,7 @@ class Organizer:
                 gkeys.append(k)
             groups[k].append(f)
             nh += 1
-            if TTY:
-                if nh % 25 == 0 or nh == ncand:
-                    print(f"\r   [IN PROGRESS] {nh} / {ncand} files ({nh * 100 // ncand}%)", end="", flush=True)
-            elif nh % 500 == 0:
-                print(f"   [IN PROGRESS] {nh} / {ncand} files ({nh * 100 // ncand}%)", flush=True)
-        if TTY and ncand:
-            print()
+            step_progress(nh, ncand)
         info("[DONE] content comparison completed.")
 
         # 3) plan
