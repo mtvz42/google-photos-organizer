@@ -794,6 +794,10 @@ class Organizer:
 
         # 2) hash only files that share their size with another file (cache when possible)
         groups, gkeys = {}, []
+        ncand = sum(1 for f in files if bysize[(info_of[f][2][0], info_of[f][0])] > 1)
+        info(f"[CALCULATING] comparing the content of {ncand} files that have the same size as another file.")
+        print("   This can take several minutes on a large archive: the script is working, please wait.", flush=True)
+        nh = 0
         for f in files:
             size, stamp, (dev, _ino), _top = info_of[f]
             if bysize[(dev, size)] < 2:
@@ -804,6 +808,15 @@ class Organizer:
                 groups[k] = []
                 gkeys.append(k)
             groups[k].append(f)
+            nh += 1
+            if TTY:
+                if nh % 25 == 0 or nh == ncand:
+                    print(f"\r   [IN PROGRESS] {nh} / {ncand} files ({nh * 100 // ncand}%)", end="", flush=True)
+            elif nh % 500 == 0:
+                print(f"   [IN PROGRESS] {nh} / {ncand} files ({nh * 100 // ncand}%)", flush=True)
+        if TTY and ncand:
+            print()
+        info("[DONE] content comparison completed.")
 
         # 3) plan
         plan, ngroups, saved, multi, nside = [], 0, 0, 0, 0

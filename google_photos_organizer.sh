@@ -268,6 +268,12 @@ dedupe_folders() {
     info "Files in the archive (excluding .json and special folders): ${#FILES[@]}"
 
     # 2) hash only files that share their size with another file (cache when possible)
+    local ncand=0 nh=0
+    for f in "${FILES[@]}"; do
+        (( ${BYSIZE["${F_INODE[$f]%%:*}|${F_SIZE[$f]}"]} > 1 )) && ncand=$((ncand+1))
+    done
+    info "[CALCULATING] comparing the content of $ncand files that have the same size as another file."
+    echo "   This can take several minutes on a large archive: the script is working, please wait."
     for f in "${FILES[@]}"; do
         k="${F_INODE[$f]%%:*}|${F_SIZE[$f]}"
         (( ${BYSIZE[$k]} > 1 )) || continue
@@ -276,7 +282,15 @@ dedupe_folders() {
         k="$k|$h"
         [[ -n "${GROUP[$k]+x}" ]] || GKEYS+=("$k")
         GROUP["$k"]+="$f"$'\n'
+        nh=$((nh+1))
+        if [[ -t 1 ]]; then
+            (( nh % 25 == 0 || nh == ncand )) && printf '\r   [IN PROGRESS] %d / %d files (%d%%)' "$nh" "$ncand" "$(( nh * 100 / ncand ))"
+        else
+            (( nh % 500 == 0 )) && printf '   [IN PROGRESS] %d / %d files (%d%%)\n' "$nh" "$ncand" "$(( nh * 100 / ncand ))"
+        fi
     done
+    [[ -t 1 ]] && (( ncand )) && echo
+    info "[DONE] content comparison completed."
 
     # 3) plan
     for k in "${GKEYS[@]}"; do
