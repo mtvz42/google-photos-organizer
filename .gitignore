@@ -1,0 +1,17 @@
+# never commit personal photos or run artefacts
+takeout-*/
+*.zip
+*.tgz
+dry_run_*.tsv
+Google_Photos_archive/
+_log/
+_index/
+_to_review/
+_rejected/
+_duplicates/
+*.partial.*
+.*.lock/
+
+# Python
+__pycache__/
+*.pyc
