@@ -60,8 +60,10 @@ are:
 - download each shared album by hand from photos.google.com
   (album → ⋮ → *Download all*); or
 - add the other people's photos to your library before exporting (the cloud
-  "Save" icon in the shared album). This is **not recommended**: the saved
-  copies count against the storage quota of your Google account.
+  "Save" icon in the shared album). Only the photos added by other people are
+  copied into your library, because your own photos are already there. This is
+  **not recommended**: these copies count against the storage quota of your
+  Google account and mix into your main library.
 
 If you download the albums by hand, they also contain **your own** photos,
 which you already have from Takeout. These copies may have the same file name
