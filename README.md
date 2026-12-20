@@ -206,6 +206,40 @@ Photos are precious, so the scripts are deliberately conservative:
 
 ---
 
+## How is this different from other tools
+
+Several good tools already work on Google Takeout exports. They mostly solve
+a different problem, so pick the one that matches what you want to do:
+
+| You want to… | Look at |
+|---|---|
+| Write the dates, GPS and descriptions from the `.json` files into the photos' EXIF | [GooglePhotosTakeoutHelper Neo](https://github.com/Xentraxx/GooglePhotosTakeoutHelper_Neo), [gophix](https://github.com/alexdachin/gophix), [google-photos-exif](https://github.com/NeoHBz/google-photos-exif) |
+| Move your library into a self-hosted [Immich](https://immich.app) server | [immich-go](https://github.com/simulot/immich-go) |
+| Keep a plain local archive of your albums, and add to it over the years | **this project** |
+
+What this project does that the others are not built for:
+
+- **Shared albums downloaded by hand.** Takeout leaves out the photos other
+  people added to albums shared with you. This script merges those downloads
+  with the Takeout export and recognises your own photos in them, even with a
+  different name or metadata.
+- **Incremental updates of the same archive.** Each new Takeout is merged into
+  the existing archive: only missing files are added, and files you moved to
+  `_rejected/` are never proposed again.
+- **Nothing is ever deleted or rewritten.** Your original files are copied
+  byte for byte; duplicates and doubtful cases are set aside for you to check,
+  and every run starts as a dry run.
+- **Plain folders, no special software.** The result is one folder per album,
+  readable by any file manager or photo viewer, with the `.json` sidecars kept
+  next to the photos.
+
+What it does **not** do: it does not write the `.json` metadata into the
+photos (see [Limitations](#limitations)). If you need that, run one of the
+tools above on a copy of the archive, so that the archive itself keeps the
+files exactly as Google exported them.
+
+---
+
 ## Requirements
 
 | Tool | Needed for | Debian/Ubuntu package |
