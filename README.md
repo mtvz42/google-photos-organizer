@@ -15,6 +15,30 @@ Two equivalent implementations are provided:
 They produce the same result and share the same cache and folder layout, so you
 can switch between them on the same archive.
 
+## Quick start
+
+On Linux (Debian/Ubuntu). For Windows and macOS see [Operating systems](#operating-systems).
+
+```bash
+# 1. install the tools and get the script
+sudo apt install libimage-exiftool-perl imagemagick ffmpeg
+git clone https://github.com/mtvz42/google-photos-organizer
+cd google-photos-organizer
+
+# 2. put the extracted takeout-* folders and the albums downloaded by hand
+#    in one folder, e.g. ~/Downloads/gphotos (see "Get the files" below)
+
+# 3. dry run: shows what would happen, changes nothing
+./google_photos_organizer.sh -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos
+
+# 4. build the archive (asks you to type YES)
+./google_photos_organizer.sh -s ~/Downloads/gphotos -d ~/Pictures/GooglePhotos --copy
+```
+
+To update the archive later, run step 4 again with a new download as `-s`:
+only the missing files are added. The Python version takes the same options
+(`python3 google_photos_organizer.py ...`). Full details in [Usage](#usage).
+
 ---
 
 ## The problem
